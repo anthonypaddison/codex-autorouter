@@ -195,7 +195,8 @@ def _ai_decision(data: dict[str, Any], root_effort: dict[str, str], reused: dict
     elif reused is not None:
         result = reused
     else:
-        result = ai_classifier.classify(str(data.get("prompt") or ""), _AI_CONFIG, _ai_catalogue())
+        result = ai_classifier.classify(str(data.get("prompt") or ""), _AI_CONFIG, _ai_catalogue(),
+                                        hook_home=CODEX_HOME)
     model, effort = result.get("model"), result.get("effort")
     role = spawn_compat.role_for(model, effort) if isinstance(model, str) and isinstance(effort, str) else None
     direct = (model, effort) == (active, root_effort["root_effort"])

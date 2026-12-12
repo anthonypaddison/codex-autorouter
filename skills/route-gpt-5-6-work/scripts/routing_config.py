@@ -18,6 +18,7 @@ DEFAULT_CLASSIFIER_TIMEOUT_SECONDS = 10
 MAX_CLASSIFIER_TIMEOUT_SECONDS = 30
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 ENV_REFERENCE = re.compile(r"[A-Z_][A-Z0-9_]{0,127}\Z")
+VAULT_VARIABLE = "AUTOROUTER_OPENAI_API_KEY"
 
 
 class ConfigError(ValueError):
@@ -81,6 +82,12 @@ def validate_config(document: Any, catalogue: dict[str, list[str]] | None = None
         expected = {"model", "effort"}
         if key == "classifier" and version == 2:
             expected.update({"provider", "credential_env"})
+            if isinstance(pair, dict) and "macos_vault" in pair:
+                expected.add("macos_vault")
+                if type(pair["macos_vault"]) is not bool or (
+                    pair["macos_vault"] and pair.get("credential_env") != VAULT_VARIABLE
+                ):
+                    raise ConfigError("invalid_macos_vault_setting")
         if (not isinstance(pair, dict) or set(pair) != expected
                 or not all(_identifier(pair[k]) for k in ("model", "effort"))):
             raise ConfigError("invalid_model_effort_pair")

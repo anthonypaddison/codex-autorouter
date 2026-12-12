@@ -2,6 +2,7 @@
 
 import copy
 import importlib
+import io
 import json
 import os
 import sys
@@ -362,6 +363,10 @@ class SetupCommandTests(unittest.TestCase):
             self.assertNotEqual(subprocess.run(invalid, capture_output=True, env=env).returncode, 0)
             self.assertEqual(path.read_bytes(), before)
             self.assertFalse((home / 'config.toml').exists())
+            args[args.index('AUTOROUTER_TEST_API_KEY')] = 'AUTOROUTER_OPENAI_API_KEY'
+            result = subprocess.run(args + ['--macos-vault'], capture_output=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIs(json.loads(path.read_text())['classifier']['macos_vault'], True)
 
     def test_setup_accepts_an_explicit_timeout_without_inference(self):
         root = Path(__file__).resolve().parents[3]
@@ -582,7 +587,7 @@ class ConfiguredHookTests(unittest.TestCase):
 
     def test_incomplete_classifier_output_requires_fallback_spawn_before_answering(self):
         runner = mock.Mock(return_value={'status': 'incomplete', 'usage': {'output_tokens': 256}})
-        self.classifier.side_effect = lambda *args: self.real_classifier(*args, runner=runner)
+        self.classifier.side_effect = lambda *args, **kw: self.real_classifier(*args, runner=runner, **kw)
         result = self.hook.handle({**self.data, 'model': 'future-small',
                                    'prompt': 'Explain a crash-safe durable FIFO using a write-ahead log. Chat only.'})
         context = result['hookSpecificOutput']['additionalContext']
@@ -859,6 +864,157 @@ class ConfiguredHookTests(unittest.TestCase):
         self.assertIn('autorouter.py setup', result['hookSpecificOutput']['additionalContext'])
         self.assertEqual(self.classifier.call_count, 0)
 
+
+
+@unittest.skipUnless(os.name == "posix", "macOS descriptor-relative vault access")
+class VaultTests(unittest.TestCase):
+    def setUp(self):
+        import ai_classifier as ai
+        self.ai = ai
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        self.path = self.home / "Library/Mobile Documents/com~apple~CloudDocs/.all-env"
+        self.path.parent.mkdir(parents=True)
+        self.name = "AUTOROUTER_OPENAI_API_KEY"
+        self.secret = "sk-" + "synthetic_worker_only"
+        self.assignment = f"export {self.name}='{self.secret}'\n"
+        self.path.write_text("OTHER=$(never-run)\n" + self.assignment)
+        self.path.chmod(0o600)
+        self.config = configuration()
+        self.config["classifier"].update(credential_env=self.name, macos_vault=True)
+        import routing_config
+        self.settings = self.home / ".codex/autorouter/config.json"
+        routing_config.save_config(self.settings, self.config)
+        for patch in (mock.patch.dict(os.environ, {}, clear=True),
+                      mock.patch.object(sys, "platform", "darwin"),
+                      mock.patch.object(ai, "_account_home", return_value=self.home)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def classify(self, *, override=None, elapsed=False, hook=None):
+        # Exercise both sides of the actual worker protocol with no OS child or HTTP.
+        process = mock.Mock(returncode=0)
+        def communicate(data, timeout):
+            self.assertNotIn(self.secret.encode(), data)
+            request = json.loads(data)
+            if elapsed:
+                request["deadline"] = 0
+            out = io.BytesIO()
+            with mock.patch.object(sys, "stdin", buffer=io.BytesIO(json.dumps(request).encode())), \
+                 mock.patch.object(sys, "stdout", buffer=out), \
+                 mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err, \
+                 mock.patch.dict(os.environ, launch.call_args.kwargs["env"], clear=True):
+                self.ai._worker()
+                self.assertEqual(err.getvalue(), "")
+            self.assertNotIn(self.secret.encode(), out.getvalue())
+            return out.getvalue(), b""
+        process.communicate.side_effect = communicate
+        with mock.patch.object(subprocess, "Popen", return_value=process) as launch, \
+             mock.patch.object(self.ai, "_http_request", return_value=answer()) as http:
+            if hook:
+                result = hook()
+            else:
+                result = self.ai.classify("Offline.", self.config, hook_home=self.home / ".codex")
+        self.assertNotIn(self.secret, repr(launch.call_args_list) + json.dumps(result) + repr(os.environ))
+        self.assertEqual(result["calls"], http.call_count)
+        self.assertLessEqual(launch.call_count, 1)
+        if http.called:
+            self.assertEqual(http.call_args.args[1], override or self.secret)
+            self.assertTrue(0 < http.call_args.args[2] <= 6)
+        return result
+
+    def test_empty_environment_and_override(self):
+        self.assertEqual(self.classify()["status"], "selected")
+        os.environ[self.name] = "valid-test-override"
+        with mock.patch.object(self.ai, "_vault_key", side_effect=AssertionError):
+            self.assertEqual(self.classify(override=os.environ[self.name])["status"], "selected")
+
+    def test_hook_output_and_ledger_exclude_vault_key(self):
+        import router_hook as hook
+        home = self.home / ".codex"
+        state = home / "state"
+        self.addCleanup(lambda: hook._configure_ai_runtime(None))
+        def submit():
+            output = hook.handle({"hook_event_name": "UserPromptSubmit", "session_id": "offline",
+                                  "turn_id": "vault", "model": "future-large",
+                                  "model_reasoning_effort": "high", "prompt": "Offline."})
+            ledger = (state / "offline--vault.json").read_text()
+            self.assertNotIn(self.secret, ledger + json.dumps(output))
+            return json.loads(ledger)["decision"]["classification"]
+        with mock.patch.multiple(hook, CODEX_HOME=home, STATE_ROOT=state,
+                                 CONFIG_PATH=home / "config.toml", HEALTH_ROOT=home / "health",
+                                 ROOT_OBSERVATION_PATH=home / "health/root-observation-v1.json",
+                                 CAPABILITY_PATH=home / "health/capability-v3.json"), \
+             mock.patch.object(hook, "_ai_catalogue", return_value=catalogue()):
+            self.assertEqual(self.classify(hook=submit)["status"], "selected")
+
+    def assert_missing(self):
+        result = self.classify()
+        self.assertEqual((result["reason_code"], result["calls"], result["status"]),
+                         ("classifier_credential_missing", 0, "fallback"))
+        self.assertEqual({k: result[k] for k in ("model", "effort")}, self.config["fallback"])
+
+    def test_missing_unavailable_and_wrong_owner(self):
+        uid = self.path.stat().st_uid
+        with mock.patch.object(os, "getuid", side_effect=[uid, uid + 1]):
+            self.assert_missing()
+        with mock.patch.object(os, "open", side_effect=PermissionError):
+            self.assert_missing()
+        self.path.chmod(0o640)
+        self.assert_missing()
+        self.path.unlink()
+        self.assert_missing()
+
+    def test_billing_consent_revoked_before_worker_runs(self):
+        self.settings.write_text(json.dumps(dict(self.config, enabled=False)))
+        with mock.patch.object(self.ai, "_private_file", wraps=self.ai._private_file) as read:
+            self.assert_missing()
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(read.call_args.args[0][-1], "config.json")
+
+    def test_duplicate_malformed_and_oversized(self):
+        for data in (self.assignment * 2, self.name + "=bad", self.name + "=$(echo x)",
+                     self.name + "=\n" + self.assignment, self.assignment + "x" * 1048576):
+            self.path.write_text(data)
+            self.assert_missing()
+
+    def test_symlinked_file_and_directory(self):
+        other = self.path.rename(self.home / "other")
+        self.path.symlink_to(other)
+        self.assert_missing()
+        self.path.unlink()
+        other.rename(self.path)
+        directory = self.path.parent.rename(self.home / "redirect")
+        self.path.parent.symlink_to(directory, target_is_directory=True)
+        self.assert_missing()
+
+    def test_classification_billing_and_vault_gates(self):
+        with mock.patch.object(subprocess, "Popen", side_effect=AssertionError):
+            self.config["enabled"] = False  # schema-v2 billing opt-out
+            self.assertEqual(self.classify()["reason_code"], "classification_disabled")
+            del self.config["enabled"]
+            self.assertEqual(self.classify()["reason_code"], "invalid_configuration")
+            self.config["enabled"] = True
+            for home in (None, self.home / "repo"):
+                self.assertEqual(self.ai.classify("Offline.", self.config, hook_home=home)["calls"], 0)
+            self.config["classifier"]["macos_vault"] = "true"
+            self.assertEqual(self.classify()["reason_code"], "invalid_configuration")
+            self.config["classifier"]["macos_vault"] = False
+            self.assert_missing()
+            self.config["classifier"].update(macos_vault=True, credential_env="OTHER")
+            self.assertEqual(self.classify()["reason_code"], "invalid_configuration")
+
+    def test_expired_resolution_and_worker_kill(self):
+        result = self.classify(elapsed=True)
+        self.assertEqual((result["calls"], result["reason_code"]), (0, "classifier_timeout"))
+        for wire, count in ((b"", 0), (b"\n", 1)):
+            worker = mock.Mock()
+            worker.communicate.side_effect = [subprocess.TimeoutExpired("worker", 6), (wire, b"")]
+            with mock.patch.object(subprocess, "Popen", return_value=worker):
+                result = self.ai.classify("Offline.", self.config, hook_home=self.home / ".codex")
+            worker.kill.assert_called_once()
+            self.assertEqual((result["calls"], result["reason_code"]), (count, "classifier_timeout"))
 
 
 class RuntimeSafetyTests(unittest.TestCase):

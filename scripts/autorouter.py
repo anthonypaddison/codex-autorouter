@@ -73,6 +73,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--classifier-effort")
     parser.add_argument("--provider", default="openai", choices=("openai",))
     parser.add_argument("--credential-env")
+    parser.add_argument("--macos-vault", action="store_true",
+                        help="Opt in to hook-only macOS .all-env lookup if the API variable is absent")
     enabled = parser.add_mutually_exclusive_group()
     enabled.add_argument("--enabled", dest="enabled", action="store_true")
     enabled.add_argument("--disabled", dest="enabled", action="store_false")
@@ -84,6 +86,8 @@ def main(argv: list[str] | None = None) -> int:
                         default=routing_config.DEFAULT_CLASSIFIER_TIMEOUT_SECONDS,
                         help="Total classifier deadline in seconds (1–30; default: 10; no retries)")
     args = parser.parse_intermixed_args(argv)
+    if args.macos_vault and args.command != "setup":
+        parser.error("--macos-vault is a setup option")
     path = args.config or routing_config.config_path()
     if args.command == "run":
         if args.task is None:
@@ -135,7 +139,8 @@ def main(argv: list[str] | None = None) -> int:
         config = routing_config.validate_config({
             "schema_version": 2, "enabled": args.enabled,
             "classifier": {"provider": args.provider, "model": args.classifier, "effort": args.classifier_effort,
-                           "credential_env": args.credential_env},
+                           "credential_env": args.credential_env,
+                           **({"macos_vault": True} if args.macos_vault else {})},
             "executors": executors, "fallback": {"model": model, "effort": effort}, "timeout_seconds": args.timeout_seconds,
         }, models)
         backup = routing_config.save_config(path, config)
