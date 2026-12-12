@@ -94,6 +94,9 @@ With the normal account's `~/.codex`, the hook prefers the configured
 the isolated worker rechecks local consent and reads only that assignment from
 `~/Library/Mobile Documents/com~apple~CloudDocs/.all-env`. No special Desktop
 launcher is needed for this path. Keep the file downloaded and readable.
+An iCloud placeholder is not a usable credential. The published
+`v0.4.0-experimental.1` tag predates this option; verify the installed
+setup command offers it before opting in.
 Both config and vault must be regular, single-link, account-owned files with
 mode 0600 or 0400 and no symlink redirects. The vault must be at most 1 MiB;
 use one plain or exported assignment, optionally quoted, without shell expansion.

@@ -105,6 +105,10 @@ cp -p "$HOME/.codex/autorouter/config.json" "$trial_dir/autorouter-config.after.
 
 ## Desktop credential availability
 
+The following describes environment-only builds. For newer builds offering
+`setup --macos-vault`, see [optional macOS hook recovery](../README.md).
+An absent environment override alone does not prove that recovery failed.
+
 The existing Terminal classification and integrated CLI execution succeeded.
 The audit Desktop process did not inherit `AUTOROUTER_OPENAI_API_KEY`. A reference
 in `.all-env` is not an exported process environment. Do not source that entire

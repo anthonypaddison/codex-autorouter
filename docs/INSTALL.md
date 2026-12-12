@@ -26,7 +26,9 @@ is required in configured mode. Catalogue availability is advisory; native Codex
 validation and session policy ultimately accept or reject a child. A returned
 selection is not execution evidence.
 
-Provision the named variable in the environment that launches Codex. Never place
+By default, provision the named variable in the environment that launches Codex.
+On macOS, builds offering `setup --macos-vault` can instead use
+[opt-in hook recovery](../README.md) with the default Codex home. Never place
 its value in setup/config JSON, task text, Git or logs. A running Desktop cannot
 inherit a later Terminal export; see [TRIAL.md](TRIAL.md) for an explicit relaunch
 procedure. Setup does not provision credentials or change global model settings.

@@ -87,6 +87,10 @@ def _private_file(parts: tuple[str, ...], limit: int) -> bytes:
             child = os.open(component, flags, dir_fd=directory)
             os.close(directory)
             directory = child
+        # Check before opening: an iCloud placeholder may otherwise trigger a download.
+        info = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+        if getattr(info, "st_flags", 0) & getattr(stat, "SF_DATALESS", 0x40000000):
+            raise ValueError
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     finally:
         os.close(directory)
@@ -143,9 +147,12 @@ def run_api(payload: dict, credential_env: str, timeout: float, *, vault: bool =
     environment = {name: os.environ[name] for name in ("SYSTEMROOT", "WINDIR") if name in os.environ}
     if not vault:
         environment[credential_env] = key
-    worker = subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--http-worker"],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              env=environment)
+    try:
+        worker = subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--http-worker"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  env=environment)
+    except OSError as exc:
+        raise ClassifierError("classifier_worker_unavailable") from exc
     try:
         output, _ = worker.communicate(json.dumps({"payload": payload, "credential_env": credential_env,
                                                    "deadline": deadline, "vault": vault}).encode(),
@@ -157,6 +164,8 @@ def run_api(payload: dict, credential_env: str, timeout: float, *, vault: bool =
             raise ClassifierError("classifier_resolution_timeout") from exc
         raise ClassifierError("classifier_timeout") from exc
     if worker.returncode != 0:
+        if vault and not output.startswith(b"\n"):
+            raise ClassifierError("classifier_worker_unavailable")
         raise ClassifierError("classifier_transport_failed")
     envelope = _decode(output)
     if not isinstance(envelope, dict):
@@ -296,7 +305,7 @@ def classify(prompt: str, config: dict[str, Any], catalogue: dict[str, list[str]
         result["reason_code"] = "classifier_timeout"
     except ClassifierError as exc:
         result["reason_code"] = exc.code
-        if exc.code in ("classifier_credential_missing", "classifier_resolution_timeout"):
+        if exc.code in ("classifier_credential_missing", "classifier_resolution_timeout", "classifier_worker_unavailable"):
             result["calls"] = 0
             if exc.code == "classifier_resolution_timeout":
                 result["reason_code"] = "classifier_timeout"

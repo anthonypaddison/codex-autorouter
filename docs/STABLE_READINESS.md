@@ -15,7 +15,7 @@ publication commit. Missing evidence leaves the gate open.
 
 | Gate | Pass criteria | Current evidence |
 | --- | --- | --- |
-| Public install and first run | Fresh account or profile installs the publicly pinned marketplace and plugin without publisher data or GitHub credentials. The wizard accepts the user's exact pairs, requires billing consent and preserves config on invalid input. Review all five hooks through Codex. | Partial. Local tag mirror installed into an empty Codex profile and setup made zero classifier calls. Offline wizard tests cover consent, validation and backup. Public Git transport and interactive host trust remain open. |
+| Public install and first run | Fresh account or profile installs the publicly pinned marketplace and plugin without publisher data or GitHub credentials. The wizard accepts the user's exact pairs, requires billing consent and preserves config on invalid input. Review all six hooks (including PreToolUse) through Codex. | Partial. Local tag mirror installed into an empty Codex profile and setup made zero classifier calls. Offline wizard tests cover consent, validation and backup. Public Git transport and interactive host trust remain open. |
 | Native routing and ledger | Eight pre-scored live synthetic tasks, four expected to stay direct and four to delegate. Require at least 7/8 expected outcomes, zero disallowed pairs, zero duplicate requests/children and zero false completion. Every delegated success must bind one exact child to start, returned evidence and completion. Run one exact directive, one continuation and one missing-key fallback separately. | Corrected candidate: two passes, one route miss, five unrun. The separate exact directive, continuation routing and missing-key fallback passed live. |
 | Deadline and recovery | Default deadline ten seconds, one classifier request per new turn, no request without a usable credential. Test timeout and unsupported selections offline. Apply the layered model-validation checks below. | Offline rejection handling and live missing-key fallback passed. Live timing across the full matrix is pending. Native rejection has not been observed on the test host. |
 | Performance | Record API success/fallback counts and per-turn elapsed time. On the eight live cases, require at most one classifier timeout or provider failure and no hook deadline errors. On 50 local direct/fallback cases, require p95 under 500 ms and no write outside the disposable profile. Track token usage when available. | 60/60 local launcher cases from the verified v0.3.0 archive, plus two duplicate deliveries, made zero API attempts. Median 98.7 ms, p95 105.7 ms, max 157.1 ms. Earlier live classifier 5.642 s within a 25.440 s turn, with 299 input and 186 output tokens. No comparative cost or live reliability claim. |
@@ -101,7 +101,7 @@ Validate the final publication artefact on its own commit.
 ### Run the five unrun cases
 
 Use the same private Terminal and disposable, authenticated Luna/Low CLI with
-the corrected candidate selected and its five hooks trusted. Before starting
+the corrected candidate selected and all six current hooks trusted. Before starting
 the CLI in that Terminal, check only whether the classifier variable is present
 and exported. This check never prints its value:
 

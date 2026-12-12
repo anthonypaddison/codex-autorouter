@@ -966,6 +966,25 @@ class VaultTests(unittest.TestCase):
         self.path.unlink()
         self.assert_missing()
 
+    def test_evicted_vault_is_not_opened(self):
+        original = os.stat
+        def metadata(path, **kwargs):
+            if path == ".all-env":
+                return mock.Mock(st_flags=0x40000000)
+            return original(path, **kwargs)
+        with mock.patch.object(os, "stat", side_effect=metadata), mock.patch.object(os, "open", wraps=os.open) as opened:
+            self.assert_missing()
+            self.assertNotIn(".all-env", [call.args[0] for call in opened.call_args_list])
+
+    def test_worker_start_failure_is_not_an_api_attempt(self):
+        for failure in (OSError(), mock.Mock(returncode=1)):
+            if not isinstance(failure, OSError):
+                failure.communicate.return_value = (b"", b"")
+            with mock.patch.object(subprocess, "Popen", side_effect=[failure]):
+                result = self.ai.classify("Offline.", self.config, hook_home=self.home / ".codex")
+            self.assertEqual((result["calls"], result["status"], result["reason_code"]),
+                             (0, "fallback", "classifier_worker_unavailable"))
+
     def test_billing_consent_revoked_before_worker_runs(self):
         self.settings.write_text(json.dumps(dict(self.config, enabled=False)))
         with mock.patch.object(self.ai, "_private_file", wraps=self.ai._private_file) as read:
