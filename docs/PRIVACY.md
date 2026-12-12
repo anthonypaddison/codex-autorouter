@@ -28,7 +28,8 @@ Builds before the ownership-marker hardening used an unbound `router-state` dire
 Checksums protect lifecycle consistency and ownership decisions; they are not cryptographic authentication against another process already running as the same operating-system user.
 # Configured AI routing candidate
 
-Setup stores only the provider, credential environment-variable name, enabled
+Setup stores only the provider, credential environment-variable name, optional
+macOS vault opt-in, enabled
 flag, exact model identifiers, allowed efforts, fallback and classifier timeout
 in `CODEX_HOME/autorouter/config.json`. It rejects
 unknown configuration fields and never stores credentials. Reconfiguration
@@ -39,10 +40,13 @@ prove a billing organisation, or attest a different Desktop process's environmen
 
 When explicitly enabled, classification sends the bounded supplied task and
 executor allowlist to OpenAI's Responses API. It does not read repository files,
-transcripts or saved Codex/ChatGPT authentication. Its only credential source is
-the explicitly configured API environment variable. The Python HTTP worker
-inherits that credential and required OS metadata, not unrelated environment
-secrets. No credential or prompt is put in argv or written to temporary files.
+transcripts or saved Codex/ChatGPT authentication. The Python HTTP worker
+inherits the explicitly configured API variable and required OS metadata by default.
+With [macOS hook recovery](../README.md) explicitly enabled and no usable override,
+the worker reads the account's fixed iCloud Drive vault as data. It has read
+access to all entries but selects only `AUTOROUTER_OPENAI_API_KEY`; the resolved
+value is not exported to Desktop, the parent hook or executor processes.
+No credential or prompt is put in argv or written to temporary files.
 Requests explicitly exclude tools and use `store:false`; this is not a claim
 that provider abuse-monitoring retention is disabled. Provider data controls and
 the user's API account apply, separately from Codex authentication/allowance.

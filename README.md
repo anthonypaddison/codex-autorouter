@@ -78,11 +78,36 @@ the same command; reinstalling is unnecessary. Schema-v1 CLI-era configurations
 remain readable but require explicit setup before API usage; no automatic
 conversion can silently start API spending.
 
-Provision the referenced environment variable in the process that starts Codex;
-Desktop must inherit it. Never paste the key into setup, task text, JSON config,
+By default, provision the referenced environment variable in the process that
+starts Codex. Never paste the key into setup, task text, JSON config,
 Git or logs. The router reads only that explicitly referenced API credential,
 never saved Codex/ChatGPT authentication. Requests use API-account billing/credits,
 not the signed-in Codex allowance. No credential is provisioned by setup.
+
+**Optional macOS hook recovery.** Add `--macos-vault` to setup only if you
+already use the fixed vault described below. Preserve your existing models,
+efforts, fallback and timeout (for example `--timeout-seconds 6`). Schema-v2
+`--enabled` remains the explicit separately billed classification opt-in;
+`classifier.macos_vault: true` is a separate permission, off by default.
+With the normal account's `~/.codex`, the hook prefers the configured
+`AUTOROUTER_OPENAI_API_KEY` environment override. Without a usable override,
+the isolated worker rechecks local consent and reads only that assignment from
+`~/Library/Mobile Documents/com~apple~CloudDocs/.all-env`. No special Desktop
+launcher is needed for this path. Keep the file downloaded and readable.
+An iCloud placeholder is not a usable credential. The published
+`v0.4.0-experimental.1` tag predates this option; verify the installed
+setup command offers it before opting in.
+Both config and vault must be regular, single-link, account-owned files with
+mode 0600 or 0400 and no symlink redirects. The vault must be at most 1 MiB;
+use one plain or exported assignment, optionally quoted, without shell expansion.
+The worker can read the entire file; this is not per-entry OS isolation.
+Missing or unsafe input fails to the existing fallback without an API request.
+Lookup shares the classifier deadline. No retry occurs after API rejection.
+
+Standalone `run`, custom Codex homes and other platforms remain environment-only.
+`status` shows the configured opt-in and environment presence, not vault validity.
+To revert, repeat setup without `--macos-vault` or restore the previous config
+backup before downgrading; older versions reject the optional field.
 
 Classification sends only the supplied task and allowlist, with a 32 KiB task
 limit, 256 output-token cap, 128 KiB response bound and a configurable 1–30 second

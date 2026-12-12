@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -72,29 +73,99 @@ def _http_request(payload: dict, key: str, timeout: float) -> dict:
         connection.close()
 
 
-def run_api(payload: dict, credential_env: str, timeout: float) -> dict:
+def _account_home() -> Path:
+    import pwd
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _private_file(parts: tuple[str, ...], limit: int) -> bytes:
+    """Worker only: open below the OS account home without following links."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    directory = os.open(_account_home(), flags)
+    try:
+        for component in parts[:-1]:
+            child = os.open(component, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        # Check before opening: an iCloud placeholder may otherwise trigger a download.
+        info = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+        if getattr(info, "st_flags", 0) & getattr(stat, "SF_DATALESS", 0x40000000):
+            raise ValueError
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    finally:
+        os.close(directory)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) not in (0o400, 0o600) or info.st_size > limit):
+            raise ValueError
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError
+        return raw
+
+
+def _vault_key() -> str:
+    # Recheck local consent inside the isolated process before opening the vault.
+    config = _decode(_private_file((".codex", "autorouter", "config.json"), 65536))
+    classifier = config.get("classifier") if isinstance(config, dict) else None
+    if (not isinstance(classifier, dict) or config.get("schema_version") != 2
+            or config.get("enabled") is not True or classifier.get("macos_vault") is not True
+            or classifier.get("provider") != "openai"
+            or classifier.get("credential_env") != "AUTOROUTER_OPENAI_API_KEY"):
+        raise ValueError
+    raw = _private_file(("Library", "Mobile Documents", "com~apple~CloudDocs", ".all-env"), 1024 * 1024)
+    value = None
+    for line in raw.splitlines():
+        match = re.fullmatch(rb"(?:export[ \t]+)?AUTOROUTER_OPENAI_API_KEY[ \t]*=[ \t]*(.*)", line.strip())
+        if match:
+            if value is not None:
+                raise ValueError
+            value = match[1]
+    if value and value[:1] in (b"'", b'"') and value[:1] == value[-1:]:
+        value = value[1:-1]
+    if not value or not re.fullmatch(rb"sk-[A-Za-z0-9_-]{16,8189}", value):
+        raise ValueError
+    return value.decode("ascii")
+
+
+def _valid_override(key: str) -> bool:
+    return bool(key) and len(key) <= 8192 and all(33 <= ord(c) <= 126 for c in key)
+
+
+def run_api(payload: dict, credential_env: str, timeout: float, *, vault: bool = False) -> dict:
     """Own the wall-clock deadline, including DNS/TLS and slow response reads.
 
     The isolated Python HTTP worker invokes no Codex CLI, hooks, tools or shell.
     Only the referenced API key and required OS metadata are inherited. Neither
     credentials nor task contents are put in argv or written to disk.
     """
+    deadline = time.monotonic() + timeout
     key = os.environ.get(credential_env, "")
-    if not key or len(key) > 8192 or any(ord(c) < 33 or ord(c) > 126 for c in key):
+    if not vault and not _valid_override(key):
         raise ClassifierError("classifier_credential_missing")
     environment = {name: os.environ[name] for name in ("SYSTEMROOT", "WINDIR") if name in os.environ}
-    environment[credential_env] = key
-    worker = subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--http-worker"],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              env=environment)
+    if not vault:
+        environment[credential_env] = key
+    try:
+        worker = subprocess.Popen([sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--http-worker"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  env=environment)
+    except OSError as exc:
+        raise ClassifierError("classifier_worker_unavailable") from exc
     try:
         output, _ = worker.communicate(json.dumps({"payload": payload, "credential_env": credential_env,
-                                                   "timeout": timeout}).encode(), timeout=timeout)
+                                                   "deadline": deadline, "vault": vault}).encode(),
+                                       timeout=max(0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired as exc:
         worker.kill()
-        worker.communicate()
+        output, _ = worker.communicate()
+        if vault and not (output or b"").startswith(b"\n"):
+            raise ClassifierError("classifier_resolution_timeout") from exc
         raise ClassifierError("classifier_timeout") from exc
     if worker.returncode != 0:
+        if vault and not output.startswith(b"\n"):
+            raise ClassifierError("classifier_worker_unavailable")
         raise ClassifierError("classifier_transport_failed")
     envelope = _decode(output)
     if not isinstance(envelope, dict):
@@ -102,6 +173,7 @@ def run_api(payload: dict, credential_env: str, timeout: float) -> dict:
     error = envelope.get("error")
     if error is not None:
         allowed = {"classifier_timeout", "classifier_authentication_failed", "classifier_api_failed",
+                   "classifier_credential_missing", "classifier_resolution_timeout",
                    "classifier_output_limit", "classifier_invalid_response", "classifier_transport_failed"}
         raise ClassifierError(error if isinstance(error, str) and error in allowed else "classifier_transport_failed")
     return envelope.get("response")
@@ -159,7 +231,8 @@ def _selection(response: Any, config: dict, preferred: str | None) -> dict:
 
 
 def classify(prompt: str, config: dict[str, Any], catalogue: dict[str, list[str]] | None = None, *,
-             preferred_model: str | None = None, runner: Callable | None = None) -> dict[str, Any]:
+             preferred_model: str | None = None, runner: Callable | None = None,
+             hook_home: Path | None = None) -> dict[str, Any]:
     started = time.monotonic()
     result = {"model": None, "effort": None, "status": "unavailable", "reason_code": "invalid_configuration",
               "duration_ms": 0, "calls": 0, "usage": {}, "catalogue_availability": "unverified",
@@ -199,9 +272,15 @@ def classify(prompt: str, config: dict[str, Any], catalogue: dict[str, list[str]
         if not isinstance(prompt, str) or len(prompt.encode()) > MAX_PROMPT_BYTES:
             result["reason_code"] = "prompt_too_large"
             return result
-        if runner is None and not os.environ.get(classifier["credential_env"]):
-            result["reason_code"] = "classifier_credential_missing"
-            return result
+        vault = False
+        if runner is None and not _valid_override(os.environ.get(classifier["credential_env"], "")):
+            # Schema 2 enabled is the existing explicit billing consent. A custom
+            # CODEX_HOME or standalone CLI --config must never authorize vault access.
+            vault = (classifier.get("macos_vault") is True and sys.platform == "darwin"
+                     and hook_home is not None and hook_home == _account_home() / ".codex")
+            if not vault:
+                result["reason_code"] = "classifier_credential_missing"
+                return result
         schema = {"type": "object", "additionalProperties": False,
                   "required": ["model", "effort", "rationale"], "properties": {
                       "model": {"type": "string", "enum": list(models)},
@@ -214,7 +293,10 @@ def classify(prompt: str, config: dict[str, Any], catalogue: dict[str, list[str]
                    "text": {"format": {"type": "json_schema", "name": "autorouter_selection",
                                        "strict": True, "schema": schema}}}
         result["calls"] = 1
-        response = (runner or run_api)(payload, classifier["credential_env"], config["timeout_seconds"])
+        if vault:
+            response = run_api(payload, classifier["credential_env"], config["timeout_seconds"], vault=True)
+        else:
+            response = (runner or run_api)(payload, classifier["credential_env"], config["timeout_seconds"])
         result["usage"] = _usage(response)
         result.update(_selection(response, config, preferred_model), status="selected", reason_code="classifier_selected")
     except routing_config.ConfigError:
@@ -223,7 +305,11 @@ def classify(prompt: str, config: dict[str, Any], catalogue: dict[str, list[str]
         result["reason_code"] = "classifier_timeout"
     except ClassifierError as exc:
         result["reason_code"] = exc.code
-    except (OSError, ValueError, TypeError, RecursionError):
+        if exc.code in ("classifier_credential_missing", "classifier_resolution_timeout", "classifier_worker_unavailable"):
+            result["calls"] = 0
+            if exc.code == "classifier_resolution_timeout":
+                result["reason_code"] = "classifier_timeout"
+    except (OSError, KeyError, ValueError, TypeError, RecursionError):
         result["reason_code"] = "classifier_unavailable"
     finally:
         result["duration_ms"] = round((time.monotonic() - started) * 1000, 3)
@@ -233,7 +319,23 @@ def classify(prompt: str, config: dict[str, Any], catalogue: dict[str, list[str]
 def _worker() -> None:
     try:
         request = json.loads(sys.stdin.buffer.read(256 * 1024 + 1))
-        response = _http_request(request["payload"], os.environ[request["credential_env"]], request["timeout"])
+        if request["vault"]:
+            if sys.platform != "darwin" or request["credential_env"] != "AUTOROUTER_OPENAI_API_KEY":
+                raise ClassifierError("classifier_credential_missing")
+            try:
+                key = _vault_key()
+            except (OSError, KeyError, ValueError, RecursionError):
+                raise ClassifierError("classifier_credential_missing") from None
+        else:
+            key = os.environ[request["credential_env"]]
+        remaining = request["deadline"] - time.monotonic()
+        if remaining <= 0:
+            raise ClassifierError("classifier_resolution_timeout")
+        if request["vault"]:
+            # JSON whitespace distinguishes a killed lookup from a possible HTTP attempt.
+            sys.stdout.buffer.write(b"\n")
+            sys.stdout.buffer.flush()
+        response = _http_request(request["payload"], key, remaining)
         envelope = {"response": response}
     except TimeoutError:
         envelope = {"error": "classifier_timeout"}
