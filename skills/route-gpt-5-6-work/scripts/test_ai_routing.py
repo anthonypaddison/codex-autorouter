@@ -37,11 +37,11 @@ def catalogue():
     }
 
 
-def answer(model="future-small", effort="low", rationale="A bounded extraction."):
+def answer(model="future-small", effort="low", **extra):
     return {
         "status": "completed", "output": [{"type": "message", "role": "assistant",
             "content": [{"type": "output_text", "text": json.dumps({
-            "model": model, "effort": effort, "rationale": rationale,
+            "model": model, "effort": effort, **extra,
         })}]}], "usage": {"input_tokens": 100,
             "input_tokens_details": {"cached_tokens": 20}, "output_tokens": 12},
     }
@@ -172,6 +172,9 @@ class ClassifierTests(unittest.TestCase):
         self.assertTrue(payload['text']['format']['strict'])
         self.assertFalse(payload['text']['format']['schema']['additionalProperties'])
         self.assertEqual(payload['max_output_tokens'], 256)
+        schema = payload['text']['format']['schema']
+        self.assertEqual(set(schema['properties']), {'model', 'effort'})
+        self.assertEqual(schema['required'], ['model', 'effort'])
         self.assertIn('Perform a read-only extraction.', json.dumps(payload['input']))
         self.assertEqual(credential_env, 'AUTOROUTER_TEST_API_KEY')
         self.assertEqual(timeout, 6)
@@ -290,9 +293,17 @@ class ClassifierTests(unittest.TestCase):
             self.assertEqual(result['status'], 'fallback')
             self.assertEqual(result['usage']['output_tokens'], 12)
 
+    def test_incomplete_reason_is_allowlisted(self):
+        for reason in ('max_output_tokens', 'content_filter', 'private data', []):
+            result = self.run_classifier({'status': 'incomplete', 'incomplete_details': {'reason': reason}})
+            self.assertEqual(result['incomplete_reason'], reason if reason in ('max_output_tokens', 'content_filter') else 'unknown')
+            self.assertNotIn('private data', json.dumps(result))
+            self.assertEqual(result['calls'], 1)
+            self.assertEqual(result['status'], 'fallback')
+
     def test_non_scalar_pair_and_duplicate_json_keys_cannot_authorise(self):
-        for text in ('{"model":[],"effort":{},"rationale":"x"}',
-                     '{"model":"outside","model":"future-small","effort":"low","rationale":"x"}'):
+        for text in ('{"model":[],"effort":{}}',
+                     '{"model":"outside","model":"future-small","effort":"low"}'):
             response = answer(); response['output'][0]['content'][0]['text'] = text
             result = self.run_classifier(response)
             self.assertEqual(result['status'], 'fallback')
@@ -473,6 +484,28 @@ class ConfiguredHookTests(unittest.TestCase):
         self.assertEqual(decision['classification']['duration_ms'], 12)
         self.assertNotIn(self.data['prompt'], json.dumps(state))
 
+    def test_classification_releases_shared_lock_but_keeps_reservation(self):
+        def while_in_flight(*args, **kwargs):
+            with self.hook._ledger_lock(blocking=False):
+                self.assertEqual(self.state()['decision']['classification']['reason_code'],
+                                 'interrupted_classification_unknown')
+            duplicate = self.hook.handle(self.data)
+            self.assertNotIn('spawn_agent(', duplicate['hookSpecificOutput']['additionalContext'])
+            return self.classifier.return_value
+        self.classifier.side_effect = while_in_flight
+        self.hook.handle(self.data)
+        self.assertEqual(self.classifier.call_count, 1)
+        self.assertTrue(self.state()['decision']['delegate'])
+
+    def test_late_result_does_not_overwrite_stopped_turn(self):
+        def stop(*args, **kwargs):
+            self.hook.handle({**self.data, 'hook_event_name': 'Stop'})
+            return self.classifier.return_value
+        self.classifier.side_effect = stop
+        self.assertIn('discarded stale', self.hook.handle(self.data)['systemMessage'])
+        self.assertFalse(self.state()['decision']['delegate'])
+        self.assertTrue(self.state()['parent_stop_observed'])
+
     def test_duplicate_root_delivery_does_not_classify_again(self):
         self.hook.handle(self.data)
         self.hook.handle(self.data)
@@ -610,6 +643,8 @@ class ConfiguredHookTests(unittest.TestCase):
                                     'last_assistant_message': 'Flush the WAL before acknowledging.'})
         self.assertTrue(stopped['continue'])
         self.assertNotEqual(stopped.get('decision'), 'block')
+        self.assertIn('future-large / high', stopped['systemMessage'])
+        self.assertNotIn('configured_', stopped['systemMessage'])
         self.assertEqual(self.state()['status'], 'FAILED_OPEN')
         self.assertEqual(self.state()['agent_attestations'], {})
         self.assertEqual(runner.call_count, 1)
