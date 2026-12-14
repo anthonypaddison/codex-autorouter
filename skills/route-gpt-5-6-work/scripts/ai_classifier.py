@@ -217,7 +217,7 @@ def _selection(response: Any, config: dict, preferred: str | None) -> dict:
     if len(messages) != 1:
         raise ClassifierError("classifier_incomplete_output")
     selected = _decode(messages[0])
-    if not isinstance(selected, dict) or set(selected) != {"model", "effort", "rationale"}:
+    if not isinstance(selected, dict) or set(selected) != {"model", "effort"}:
         raise ClassifierError("classifier_invalid_selection")
     model, effort = selected["model"], selected["effort"]
     models = {entry["model"]: entry["efforts"] for entry in config["executors"]}
@@ -225,9 +225,7 @@ def _selection(response: Any, config: dict, preferred: str | None) -> dict:
         raise ClassifierError("classifier_selection_not_permitted")
     if preferred is not None and model != preferred:
         raise ClassifierError("classifier_preference_mismatch")
-    if not isinstance(selected["rationale"], str) or not 1 <= len(selected["rationale"]) <= 240:
-        raise ClassifierError("classifier_invalid_rationale")
-    return {"model": model, "effort": effort}  # Never persist generated rationale.
+    return {"model": model, "effort": effort}
 
 
 def classify(prompt: str, config: dict[str, Any], catalogue: dict[str, list[str]] | None = None, *,
@@ -282,10 +280,9 @@ def classify(prompt: str, config: dict[str, Any], catalogue: dict[str, list[str]
                 result["reason_code"] = "classifier_credential_missing"
                 return result
         schema = {"type": "object", "additionalProperties": False,
-                  "required": ["model", "effort", "rationale"], "properties": {
+                  "required": ["model", "effort"], "properties": {
                       "model": {"type": "string", "enum": list(models)},
-                      "effort": {"type": "string", "enum": sorted({e for es in models.values() for e in es})},
-                      "rationale": {"type": "string", "minLength": 1, "maxLength": 240}}}
+                      "effort": {"type": "string", "enum": sorted({e for es in models.values() for e in es})}}}
         payload = {"model": classifier["model"], "reasoning": {"effort": classifier["effort"]},
                    "instructions": INSTRUCTION, "input": json.dumps({"task": prompt,
                        "permitted_executors": config["executors"], "preferred_model": preferred_model}),
@@ -298,6 +295,10 @@ def classify(prompt: str, config: dict[str, Any], catalogue: dict[str, list[str]
         else:
             response = (runner or run_api)(payload, classifier["credential_env"], config["timeout_seconds"])
         result["usage"] = _usage(response)
+        if isinstance(response, dict) and response.get("status") == "incomplete":
+            details = response.get("incomplete_details")
+            reason = details.get("reason") if isinstance(details, dict) else None
+            result["incomplete_reason"] = reason if reason in ("max_output_tokens", "content_filter") else "unknown"
         result.update(_selection(response, config, preferred_model), status="selected", reason_code="classifier_selected")
     except routing_config.ConfigError:
         result.update(model=None, effort=None, status="unavailable", reason_code="invalid_configuration")

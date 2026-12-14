@@ -976,6 +976,18 @@ class ChildDiscoveryTests(unittest.TestCase):
     def _attest(self, agent_id: str | None = None) -> dict:
         return router_hook._attest_child(self.parent, self.CHILD if agent_id is None else agent_id, self.expected)
 
+    def test_pre_task_compaction_is_not_an_execution(self):
+        meta, real = self._records()
+        compact = {"type": "turn_context", "payload": {**real["payload"], "turn_id": "auto-compact-0"}}
+        self._child(records=[meta, compact])
+        self.assertFalse(self._attest()["matched"])
+        self._child(records=[meta, compact, real])
+        self.assertTrue(self._attest()["matched"])
+        self.assertEqual(real["payload"]["turn_id"], self._attest()["turn_id"])
+        compact["payload"]["root_turn_id"] = "real-parent"
+        self._child(records=[meta, compact, real])
+        self.assertTrue(self._attest()["contradictory"])
+
     def test_cross_date_exact_child_is_discovered_and_attested(self) -> None:
         self._child()
         result = self._attest()
@@ -1417,6 +1429,38 @@ class TaskNameReceiptTests(unittest.TestCase):
             state["plugin_identity"] = "sha256:previous-candidate"
         router_hook._reconcile_subagent_transcript({"transcript_path": str(path)}, state)
         return state
+
+    def test_parent_stop_then_exact_late_child_recovers(self):
+        self._fixture()
+        path = self.child.with_name(f"rollout-{self.session}.jsonl")
+        path.write_text("".join(json.dumps(row) + "\n" for row in self.records[:3]))
+        router_hook.handle({**self.base, "hook_event_name": "Stop"})
+        state = RouterTests._ledger(self, self.session, self.turn)
+        self.assertEqual(state["status"], "FAILED_OPEN")
+        self.assertFalse(router_hook._spawn_contract_compliant(state, self.child_id))
+        self.assertFalse(router_hook.CAPABILITY_PATH.exists())
+        self.assertTrue(state["spawn_contracts"]["direct:exact-spawn"]["awaiting_completion"])
+        path.write_text("".join(json.dumps(row) + "\n" for row in self.records[:4]))
+        router_hook.handle({**self.base, "hook_event_name": "SubagentStop", "agent_id": self.child_id,
+                            "turn_id": "child-turn", "model": "gpt-6-sol", "reasoning_effort": "medium",
+                            "last_assistant_message": self.records[4]["payload"]["content"]})
+        state = RouterTests._ledger(self, self.session, self.turn)
+        self.assertEqual(state["status"], "COMPLETE")
+        self.assertTrue(router_hook._spawn_contract_compliant(state, self.child_id))
+        self.assertTrue(state["agent_attestations"][self.child_id]["matched"])
+        self.assertFalse(state["violations"])
+
+    def test_late_wrong_completion_stays_invalid(self):
+        self._fixture()
+        remaining = self.records[3:]
+        self.records = self.records[:3]
+        state = self._scan()
+        router_hook._write_existing_state(self.base, state)
+        self.records.extend(remaining)
+        self.records[3]["payload"]["item"]["agent_path"] = "/root/other"
+        state = self._scan()
+        self.assertFalse(router_hook._spawn_contract_compliant(state, self.child_id))
+        self.assertFalse(router_hook.CAPABILITY_PATH.exists())
 
     def test_task_name_result_earns_receipt_only_with_exact_host_bridge(self):
         import check_hooks
@@ -1968,13 +2012,34 @@ class PreSpawnGuardTests(unittest.TestCase):
         self.assertEqual("deny", payload["permissionDecision"])
         self.assertIn(reason, payload["permissionDecisionReason"])
 
-    def test_recorded_missing_and_wrong_arguments_are_denied(self):
+    def test_missing_fields_only_are_filled_once_from_exact_route(self):
+        for index, omitted in enumerate([{"model"}, {"reasoning_effort"}, {"model", "reasoning_effort"}]):
+            self.parent["turn_id"] = f"repair-{index}"
+            self.route()
+            original = {k: v for k, v in self.pending.items() if k not in omitted}
+            output = self.spawn(original)["hookSpecificOutput"]
+            self.assertEqual("allow", output["permissionDecision"])
+            self.assertEqual(self.pending, output["updatedInput"])
+            state = router_hook._read_state(self.parent)
+            self.assertEqual(set(state["spawn_filled_fields"]), omitted)
+            self.assertFalse(state["agent_attestations"])
+            self.assertNotIn(self.pending["message"], json.dumps(state))
+            payload = {"type": "function_call", "name": "spawn_agent", "arguments": original,
+                       "call_id": state["pre_spawn_authorization"]}
+            self.assertTrue(router_hook._collaboration_spawn(payload, state)[3]["spawn_contract_valid"])
+            payload["call_id"] = "other"
+            self.assertFalse(router_hook._collaboration_spawn(payload, state)[3]["spawn_contract_valid"])
+            self.assertDenied(self.spawn(original), "already")
+
+    def test_wrong_arguments_and_unsafe_partial_calls_are_denied(self):
         self.route()
+        partial = {k: v for k, v in self.pending.items() if k != "model"}
         cases = [
-            ({k: v for k, v in self.pending.items() if k not in {"model", "reasoning_effort"}},
-             "missing_model,missing_reasoning_effort"),
-            ({k: v for k, v in self.pending.items() if k != "model"}, "missing_model"),
-            ({k: v for k, v in self.pending.items() if k != "reasoning_effort"}, "missing_reasoning_effort"),
+            ({**partial, "message": ""}, "invalid_message"),
+            ({**partial, "fork_turns": "all"}, "invalid_fork_turns"),
+            ({**partial, "service_tier": "fast"}, "unexpected fields"),
+            ({**partial, "reasoning_effort": "medium"}, "selected executor"),
+            ({**partial, "reasoning_effort": None}, "invalid_reasoning_effort"),
             ({**self.pending, "model": "gpt-6.1-terra", "reasoning_effort": "medium"}, "selected executor"),
             ({**self.pending, "reasoning_effort": "medium"}, "selected executor"),
             ({**self.pending, "model": "outside-allowlist"}, "invalid_model"),
@@ -1984,7 +2049,7 @@ class PreSpawnGuardTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.assertDenied(self.spawn(args), reason)
         state = router_hook._read_state(self.parent)
-        self.assertTrue(any("missing_model,missing_reasoning_effort" in v for v in state["violations"]))
+        self.assertTrue(any("invalid_message" in v for v in state["violations"]))
         self.assertEqual([], state["subagents_started"])
 
     def test_recorded_sol_and_terra_arguments_are_permitted_once(self):
@@ -2003,6 +2068,19 @@ class PreSpawnGuardTests(unittest.TestCase):
             results = list(workers.map(lambda i: self.spawn(self.pending, tool_use_id=f"call_attempt_{i}"), (1, 2)))
         self.assertEqual(1, results.count(None))
         self.assertDenied(next(r for r in results if r is not None), "already")
+
+    def test_unrelated_classification_does_not_block_valid_spawn(self):
+        self.route()
+
+        def during_request(*args, **kwargs):
+            self.assertIsNone(self.spawn(self.pending))
+            return {"model": "gpt-6.1-sol", "effort": "high", "status": "selected", "calls": 1}
+
+        with mock.patch.object(router_hook.ai_classifier, "classify", side_effect=during_request) as api:
+            router_hook.handle({**self.parent, "hook_event_name": "UserPromptSubmit",
+                                "session_id": "other-chat", "prompt": "Explain this function."})
+        api.assert_called_once()
+        self.assertDenied(self.spawn(self.pending), "already")
 
     def test_busy_ledger_returns_deny_without_waiting_for_classification(self):
         self.route()
