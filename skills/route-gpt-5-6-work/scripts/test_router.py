@@ -976,6 +976,18 @@ class ChildDiscoveryTests(unittest.TestCase):
     def _attest(self, agent_id: str | None = None) -> dict:
         return router_hook._attest_child(self.parent, self.CHILD if agent_id is None else agent_id, self.expected)
 
+    def test_pre_task_compaction_is_not_an_execution(self):
+        meta, real = self._records()
+        compact = {"type": "turn_context", "payload": {**real["payload"], "turn_id": "auto-compact-0"}}
+        self._child(records=[meta, compact])
+        self.assertFalse(self._attest()["matched"])
+        self._child(records=[meta, compact, real])
+        self.assertTrue(self._attest()["matched"])
+        self.assertEqual(real["payload"]["turn_id"], self._attest()["turn_id"])
+        compact["payload"]["root_turn_id"] = "real-parent"
+        self._child(records=[meta, compact, real])
+        self.assertTrue(self._attest()["contradictory"])
+
     def test_cross_date_exact_child_is_discovered_and_attested(self) -> None:
         self._child()
         result = self._attest()
@@ -1417,6 +1429,38 @@ class TaskNameReceiptTests(unittest.TestCase):
             state["plugin_identity"] = "sha256:previous-candidate"
         router_hook._reconcile_subagent_transcript({"transcript_path": str(path)}, state)
         return state
+
+    def test_parent_stop_then_exact_late_child_recovers(self):
+        self._fixture()
+        path = self.child.with_name(f"rollout-{self.session}.jsonl")
+        path.write_text("".join(json.dumps(row) + "\n" for row in self.records[:3]))
+        router_hook.handle({**self.base, "hook_event_name": "Stop"})
+        state = RouterTests._ledger(self, self.session, self.turn)
+        self.assertEqual(state["status"], "FAILED_OPEN")
+        self.assertFalse(router_hook._spawn_contract_compliant(state, self.child_id))
+        self.assertFalse(router_hook.CAPABILITY_PATH.exists())
+        self.assertTrue(state["spawn_contracts"]["direct:exact-spawn"]["awaiting_completion"])
+        path.write_text("".join(json.dumps(row) + "\n" for row in self.records[:4]))
+        router_hook.handle({**self.base, "hook_event_name": "SubagentStop", "agent_id": self.child_id,
+                            "turn_id": "child-turn", "model": "gpt-6-sol", "reasoning_effort": "medium",
+                            "last_assistant_message": self.records[4]["payload"]["content"]})
+        state = RouterTests._ledger(self, self.session, self.turn)
+        self.assertEqual(state["status"], "COMPLETE")
+        self.assertTrue(router_hook._spawn_contract_compliant(state, self.child_id))
+        self.assertTrue(state["agent_attestations"][self.child_id]["matched"])
+        self.assertFalse(state["violations"])
+
+    def test_late_wrong_completion_stays_invalid(self):
+        self._fixture()
+        remaining = self.records[3:]
+        self.records = self.records[:3]
+        state = self._scan()
+        router_hook._write_existing_state(self.base, state)
+        self.records.extend(remaining)
+        self.records[3]["payload"]["item"]["agent_path"] = "/root/other"
+        state = self._scan()
+        self.assertFalse(router_hook._spawn_contract_compliant(state, self.child_id))
+        self.assertFalse(router_hook.CAPABILITY_PATH.exists())
 
     def test_task_name_result_earns_receipt_only_with_exact_host_bridge(self):
         import check_hooks
