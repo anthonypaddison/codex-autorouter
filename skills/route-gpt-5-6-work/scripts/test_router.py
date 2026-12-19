@@ -4332,6 +4332,10 @@ class RouterTests(unittest.TestCase):
         )
         high_context = router_hook._context(high_root)
         self.assertEqual({"gpt6_sol_high": 2}, high_root["orchestration"]["required_agents"])
+        names = re.findall(r'"task_name":"([^"]+)"', high_context)
+        self.assertEqual(2, len(set(names)))
+        for name in names:
+            self.assertRegex(name, r'^[a-z][a-z0-9_]{0,31}$')
         self.assertIn('"model":"gpt-6-sol"', high_context)
         self.assertIn('"reasoning_effort":"high"', high_context)
         self.assertNotIn("gpt-5.6-", high_context)
@@ -4822,10 +4826,12 @@ class RouterTests(unittest.TestCase):
         decision["effort_evidence"] = "owned_agent_config_intent"
         decision["visible_route"] = router_hook._visible_route(decision, {})
         decision["announce_route"] = False
-        context = router_hook._context(decision)
+        context = router_hook._context(decision, "turn-a")
+        self.assertEqual(context, router_hook._context(decision, "turn-a"))
         self.assertIn("MANDATORY SPAWN ARGUMENT CONTRACT", context)
+        name = json.JSONDecoder().raw_decode(context.split("spawn_agent(", 1)[1])[0]["task_name"]
         self.assertIn(
-            'spawn_agent({"fork_turns":"none","task_name":"<unique-1>","message":"<distilled-task>","model":"gpt-6-sol","reasoning_effort":"high"})',
+            'spawn_agent({"fork_turns":"none","task_name":"' + name + '","message":"<distilled-task>","model":"gpt-6-sol","reasoning_effort":"high"})',
             context,
         )
         self.assertIn("`fork_turns` must be exactly `\"none\"`", context)

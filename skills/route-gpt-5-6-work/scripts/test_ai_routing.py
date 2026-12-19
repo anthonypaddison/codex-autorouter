@@ -484,6 +484,17 @@ class ConfiguredHookTests(unittest.TestCase):
     def state(self):
         return json.loads((self.home / 'state/configured-session--configured-turn.json').read_text())
 
+    def test_repeated_task_in_same_chat_gets_distinct_concrete_spawn_names(self):
+        names = []
+        for turn in ('configured-turn', 'configured-turn-2'):
+            result = self.hook.handle({**self.data, 'turn_id': turn})
+            context = result['hookSpecificOutput']['additionalContext']
+            arguments, _ = json.JSONDecoder().raw_decode(context.split('spawn_agent(', 1)[1])
+            names.append(arguments['task_name'])
+        self.assertNotEqual(*names)
+        for name in names:
+            self.assertRegex(name, r'^[a-z][a-z0-9_]{0,31}$')
+
     def test_configured_selection_plans_one_native_validated_request_not_execution(self):
         with mock.patch.object(self.hook, 'classify_prompt', side_effect=AssertionError('legacy path')):
             result = self.hook.handle(self.data)

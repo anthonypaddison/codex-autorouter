@@ -2835,7 +2835,7 @@ def _json_output(payload: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(payload, separators=(",", ":")))
 
 
-def _context(decision: dict[str, Any]) -> str:
+def _context(decision: dict[str, Any], turn_id: str | None = None) -> str:
     setup_notice = (
         "Autorouter setup is available: run `python3 <plugin-root>/scripts/autorouter.py setup` to choose the classifier, "
         "permitted executors and fallback. Legacy routing is retained until setup; do not run setup without user approval.\n"
@@ -2871,8 +2871,11 @@ def _context(decision: dict[str, Any]) -> str:
     plan = decision["orchestration"]
     mode = plan["mode"]
     required_call_shapes = []
+    # Codex reserves child paths across turns, even after Desktop restarts.
+    turn_key = hashlib.sha256(turn_id.encode()).hexdigest()[:20] if turn_id else secrets.token_hex(10)
     for role, count in plan["required_agents"].items():
-        for index in range(count):
+        for _ in range(count):
+            task_name = f"router_{turn_key}_{len(required_call_shapes) + 1}"
             spec = ROUTES[role]
             model = str(spec["model"])
             effort = str(spec["effort"])
@@ -2880,19 +2883,19 @@ def _context(decision: dict[str, Any]) -> str:
             root_model = str(decision.get("actual_root_model") or "")
             if "classification" in decision:
                 arguments = spawn_compat.build_arguments(
-                    model=model, effort=effort, task_name=f"<unique-{index + 1}>", message="<distilled-task>",
+                    model=model, effort=effort, task_name=task_name, message="<distilled-task>",
                 )
             elif model == "gpt-6-astra" and decision.get("astra_gate") == "explicit_user_request":
                 arguments = spawn_compat.build_explicit_astra_arguments(
                     effort=effort, discovery_state=discovery, root_model=root_model,
-                    task_name=f"<unique-{index + 1}>", message="<distilled-task>",
+                    task_name=task_name, message="<distilled-task>",
                 )
             else:
                 arguments = spawn_compat.build_policy_arguments(
                     profile_id=str(spec.get("profile") or ""), model=model, effort=effort,
                     discovery_state=discovery, root_model=root_model,
                     root_effort=str(decision.get("task_profile", {}).get("active_effort") or "unknown"),
-                    task_name=f"<unique-{index + 1}>", message="<distilled-task>",
+                    task_name=task_name, message="<distilled-task>",
                     independent_parallel=mode in {"routing_council", "evidence_then_owner"},
                 )
             required_call_shapes.append(spawn_compat.render_call(arguments))
@@ -2913,7 +2916,7 @@ def _context(decision: dict[str, Any]) -> str:
         )
     elif mode == "single_delegate":
         execution = (
-            f"Before substantial work, spawn exactly one `{decision['model']}` child at `{decision['effort']}` effort with a unique descriptive `task_name`. "
+            f"Before substantial work, spawn exactly one `{decision['model']}` child at `{decision['effort']}` effort using the supplied `task_name` unchanged. "
             "Wait for its distilled result, then synthesize in the root."
         )
         if decision.get("classification", {}).get("status") == "fallback":
@@ -5031,7 +5034,7 @@ def _finish_classification(data: dict, root_effort: dict, reserved: dict) -> dic
         state["telemetry"]["requested_child_models"] = list(dict.fromkeys(ROUTES[role]["model"] for role in roles))
         state["telemetry"]["effort_intents"] = list(dict.fromkeys(ROUTES[role]["effort"] for role in roles))
         _write_existing_state(data, state)
-        return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": _context(decision)}}
+        return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": _context(decision, state["turn_id"])}}
 
 
 def _handle_unlocked(data: dict[str, Any]) -> dict[str, Any] | Callable[[], dict] | None:
@@ -5082,7 +5085,7 @@ def _handle_unlocked(data: dict[str, Any]) -> dict[str, Any] | Callable[[], dict
                 decision["visible_route"] = _visible_route(decision, data)
                 decision["announce_route"] = False
                 _write_existing_state(data, state)
-                return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": _context(decision)}}
+                return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": _context(decision, state["turn_id"])}}
         routing_profile, routing_profile_source = _read_routing_profile()
         previous = _latest_session_state(data.get("session_id"), data.get("turn_id"))
         previous_decision = previous["decision"] if previous else {}
@@ -5214,7 +5217,7 @@ def _handle_unlocked(data: dict[str, Any]) -> dict[str, Any] | Callable[[], dict
         _write_existing_state(data, state)
         if classify_after_reservation:
             return lambda: _finish_classification(data, root_effort, state)
-        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": _context(decision)}}
+        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": _context(decision, state["turn_id"])}}
 
     agent_id = str(data.get("agent_id") or "")
     state = _state_for_agent(data.get("session_id"), agent_id) if agent_id else None
