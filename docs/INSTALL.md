@@ -122,6 +122,13 @@ Do not substitute `main`: a moving branch does not identify the reviewed bytes. 
 
 Open `/hooks`, review the entries for the installed version, and trust the exact definitions. Each command should resolve to the installed plugin's own `${PLUGIN_ROOT}` or `%PLUGIN_ROOT%`.
 
+In the development build, configured routing uses Codex's `PreToolUse`
+`updatedInput` support to fill omitted model or effort fields only for an
+otherwise valid direct spawn on that exact authorised turn. Explicit conflicts
+are denied. A rewrite is not execution evidence: the same child lifecycle and
+attestation checks still apply. Use a host supporting local function rewrites;
+the published tag does not include this correction.
+
 | Version | Bundled hooks | `PreToolUse` spawn guard |
 | --- | ---: | --- |
 | Published `v0.3.0` | 5 | No |

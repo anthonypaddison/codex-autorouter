@@ -118,6 +118,23 @@ class SpawnCompatibilityTests(unittest.TestCase):
         for source in ('/* never closed ' + call, ' ' * (256 * 1024) + call):
             self.assertFalse(any(item["spawn_contract_valid"] for item in spawn_compat.observe_nested_calls(source)))
 
+    def test_diagnostic_with_interpolation_is_not_a_second_worker(self):
+        observe = spawn_compat.observe_nested_calls
+        source = "const q = `if name in ['spawn_agent']:` ; run(`cat ${load('script')}`)"
+        self.assertEqual([], observe(source))
+        ambiguous = observe("`${tools.spawn_agent(args)}`")
+        self.assertFalse(ambiguous[0]["spawn_contract_valid"])
+        self.assertTrue(ambiguous[0]["unparsed_source"])
+
+    def test_static_diagnostic_template_is_not_a_spawn(self) -> None:
+        observe = spawn_compat.observe_nested_calls
+        diagnostic = "const q = `if name == 'spawn_agent':\n    print(count)`;"
+        self.assertEqual(observe(diagnostic), [])
+        calls = observe(diagnostic + "tools.spawn_agent({message: `text`})")
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(calls[0]["spawn_contract_valid"])
+        self.assertFalse(observe("`${tools.spawn_agent(args)}`")[0]["spawn_contract_valid"])
+
     def test_nested_message_with_spawn_code_is_not_a_second_call(self) -> None:
         args = spawn_compat.build_arguments(model="gpt-6-sol", effort="medium", task_name="bounded",
                                            message='Example: tools.spawn_agent({model:"gpt-6-sol",fork_turns:"all"})')

@@ -20,7 +20,7 @@ import tokenize
 import platform
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 SCRIPT_ROOT = Path(__file__).resolve().parent
 if str(SCRIPT_ROOT) not in sys.path:
@@ -2835,7 +2835,7 @@ def _json_output(payload: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(payload, separators=(",", ":")))
 
 
-def _context(decision: dict[str, Any]) -> str:
+def _context(decision: dict[str, Any], turn_id: str | None = None) -> str:
     setup_notice = (
         "Autorouter setup is available: run `python3 <plugin-root>/scripts/autorouter.py setup` to choose the classifier, "
         "permitted executors and fallback. Legacy routing is retained until setup; do not run setup without user approval.\n"
@@ -2871,8 +2871,11 @@ def _context(decision: dict[str, Any]) -> str:
     plan = decision["orchestration"]
     mode = plan["mode"]
     required_call_shapes = []
+    # Codex reserves child paths across turns, even after Desktop restarts.
+    turn_key = hashlib.sha256(turn_id.encode()).hexdigest()[:20] if turn_id else secrets.token_hex(10)
     for role, count in plan["required_agents"].items():
-        for index in range(count):
+        for _ in range(count):
+            task_name = f"router_{turn_key}_{len(required_call_shapes) + 1}"
             spec = ROUTES[role]
             model = str(spec["model"])
             effort = str(spec["effort"])
@@ -2880,19 +2883,19 @@ def _context(decision: dict[str, Any]) -> str:
             root_model = str(decision.get("actual_root_model") or "")
             if "classification" in decision:
                 arguments = spawn_compat.build_arguments(
-                    model=model, effort=effort, task_name=f"<unique-{index + 1}>", message="<distilled-task>",
+                    model=model, effort=effort, task_name=task_name, message="<distilled-task>",
                 )
             elif model == "gpt-6-astra" and decision.get("astra_gate") == "explicit_user_request":
                 arguments = spawn_compat.build_explicit_astra_arguments(
                     effort=effort, discovery_state=discovery, root_model=root_model,
-                    task_name=f"<unique-{index + 1}>", message="<distilled-task>",
+                    task_name=task_name, message="<distilled-task>",
                 )
             else:
                 arguments = spawn_compat.build_policy_arguments(
                     profile_id=str(spec.get("profile") or ""), model=model, effort=effort,
                     discovery_state=discovery, root_model=root_model,
                     root_effort=str(decision.get("task_profile", {}).get("active_effort") or "unknown"),
-                    task_name=f"<unique-{index + 1}>", message="<distilled-task>",
+                    task_name=task_name, message="<distilled-task>",
                     independent_parallel=mode in {"routing_council", "evidence_then_owner"},
                 )
             required_call_shapes.append(spawn_compat.render_call(arguments))
@@ -2913,7 +2916,7 @@ def _context(decision: dict[str, Any]) -> str:
         )
     elif mode == "single_delegate":
         execution = (
-            f"Before substantial work, spawn exactly one `{decision['model']}` child at `{decision['effort']}` effort with a unique descriptive `task_name`. "
+            f"Before substantial work, spawn exactly one `{decision['model']}` child at `{decision['effort']}` effort using the supplied `task_name` unchanged. "
             "Wait for its distilled result, then synthesize in the root."
         )
         if decision.get("classification", {}).get("status") == "fallback":
@@ -3796,6 +3799,9 @@ def _attest_child(parent_transcript: Path, agent_id: str, expected: dict[str, An
         return attestation
     candidate = candidates[0]
     contexts: set[tuple[str, str, str]] = set()
+    # Only the parent's fully correlated follow-up sequence permits multiple turns.
+    turns = expected.get("completion_turns", ())
+    finished = 0
     mutation_seen = False
     recursive_spawn_seen = False
     identity_seen = False
@@ -3803,7 +3809,7 @@ def _attest_child(parent_transcript: Path, agent_id: str, expected: dict[str, An
     structured_completion = True
 
     def visit(record: dict[str, Any]) -> bool:
-        nonlocal mutation_seen, recursive_spawn_seen, identity_seen, structured_completion
+        nonlocal mutation_seen, recursive_spawn_seen, identity_seen, structured_completion, finished
         payload = record.get("payload", {})
         if not isinstance(payload, dict):
             raise _TranscriptIncomplete
@@ -3824,7 +3830,13 @@ def _attest_child(parent_transcript: Path, agent_id: str, expected: dict[str, An
             relevant = True
         if expected.get("task_path") and record.get("type") == "event_msg" and payload.get("type") == "task_complete":
             pair = (_bounded_transcript_key(payload.get("root_turn_id")), _bounded_transcript_key(payload.get("turn_id")))
-            if len(completions) == 2 and pair not in completions:
+            if turns and pair not in completions:
+                if (finished >= len(turns) or pair != (expected["parent_turn_id"], turns[finished])
+                        or (expected["model"], expected["effort"], pair[1]) not in contexts):
+                    attestation["contradictory"] = True
+                    return False
+                finished += 1
+            if not turns and len(completions) == 2 and pair not in completions:
                 raise _TranscriptIncomplete
             completions.add(pair)
             message = payload.get("last_agent_message")
@@ -3838,6 +3850,18 @@ def _attest_child(parent_transcript: Path, agent_id: str, expected: dict[str, An
                 _bounded_transcript_key(payload.get("effort")),
                 _bounded_transcript_key(payload.get("turn_id")),
             )
+            # Desktop may emit a synthetic context before the child task.
+            # It has no parent turn and cannot attest an execution by itself.
+            if (not contexts and not payload.get("root_turn_id")
+                    and re.fullmatch(r"auto-compact-[0-9]+", context[2])):
+                return False
+            if turns:
+                if (finished >= len(turns) or context != (expected["model"], expected["effort"], turns[finished])
+                        or payload.get("root_turn_id") != expected["parent_turn_id"]):
+                    attestation["contradictory"] = True
+                else:
+                    contexts.add(context)
+                return True
             if context not in contexts and len(contexts) < 2:
                 contexts.add(context)
             if context not in contexts or len(contexts) > 1:
@@ -3867,6 +3891,12 @@ def _attest_child(parent_transcript: Path, agent_id: str, expected: dict[str, An
     if not identity_seen or not contexts or attestation["contradictory"]:
         attestation["reconciliation_status"] = "INCOMPLETE"
         return attestation
+    if turns:
+        if finished != len(turns):
+            attestation["reconciliation_status"] = "INCOMPLETE"
+            return attestation
+        attestation["completed_turn_ids"] = list(turns)
+        contexts = {(expected["model"], expected["effort"], turns[0])}
     if len(contexts) == 1:
         model, effort, turn_id = next(iter(contexts))
         if not turn_id:
@@ -3878,7 +3908,8 @@ def _attest_child(parent_transcript: Path, agent_id: str, expected: dict[str, An
         attestation["matched"] = model == expected["model"] and effort == expected["effort"]
         if expected.get("task_path"):
             attestation["completion_matched"] = bool(
-                completions == {(str(expected.get("parent_turn_id") or ""), turn_id)} and structured_completion
+                completions == {(str(expected.get("parent_turn_id") or ""), tid) for tid in turns or (turn_id,)}
+                and structured_completion
             )
             attestation["matched"] &= attestation["completion_matched"] and not recursive_spawn_seen
         attestation["reconciliation_status"] = "FOUND"
@@ -3946,7 +3977,7 @@ def _transcript_turn_matches(payload: dict[str, Any], state: dict[str, Any]) -> 
     return str(metadata.get("turn_id")) == str(state.get("turn_id"))
 
 
-def _collaboration_spawn(payload: dict[str, Any]) -> tuple[str, str, bool, dict[str, Any]] | None:
+def _collaboration_spawn(payload: dict[str, Any], state: dict | None = None) -> tuple[str, str, bool, dict[str, Any]] | None:
     if payload.get("type") != "function_call" or payload.get("name") != "spawn_agent":
         return None
     if payload.get("namespace") not in {None, "collaboration"}:
@@ -3959,10 +3990,18 @@ def _collaboration_spawn(payload: dict[str, Any]) -> tuple[str, str, bool, dict[
             return None
     if not isinstance(arguments, dict):
         return None
-    role = spawn_compat.role_from_arguments(arguments) or ""
     call_id = str(payload.get("call_id") or "")
     if not call_id:
         return None
+    # Rollouts can contain the original call, not the hook's replacement.
+    # Recover only authorised intent; child execution still needs attestation.
+    if state and state.get("pre_spawn_authorization") == call_id and state.get("spawn_filled_fields"):
+        decision = state["decision"]
+        arguments = dict(arguments)
+        for field in state["spawn_filled_fields"]:
+            if field in ("model", "reasoning_effort"):
+                arguments.setdefault(field, decision["model" if field == "model" else "effort"])
+    role = spawn_compat.role_from_arguments(arguments) or ""
     observation = {**spawn_compat.validate_arguments(arguments), "task_name": arguments.get("task_name")}
     return role, call_id, "service_tier" in arguments, observation
 
@@ -4037,8 +4076,11 @@ def _bind_spawn_contract(state: dict[str, Any], agent_id: str, keys: list[str]) 
     if unique:
         record["agent_id"] = agent_id
         agent["spawn_call_key"] = keys[0]
-    agent["spawn_contract_valid"] = bool(unique and record.get("spawn_contract_valid") is True)
+    pending = record.get("awaiting_completion") is True
+    agent["spawn_contract_valid"] = bool(unique and not pending and record.get("spawn_contract_valid") is True)
     agent["spawn_contract_reasons"] = list(record.get("reasons", [])) if unique else ["unproven_call_binding"]
+    if pending:
+        agent["spawn_contract_reasons"].append("awaiting_completion")
 
 
 def _link_spawn_contract(context: dict[str, Any], agent_id: str, keys: list[str]) -> None:
@@ -4433,6 +4475,8 @@ def _subagent_scan_context(state: dict[str, Any]) -> dict[str, Any] | None:
         "task_names": {},
         "task_outputs": {},
         "exact_turn_calls": set(),
+        "followup_targets": {},
+        "followup_events": {},
         "lifecycle_starts": {},
         "lifecycle_completions": {},
     }
@@ -4522,7 +4566,7 @@ def _consume_subagent_record(
     payload = record.get("payload", {})
     if not isinstance(payload, dict) or not _transcript_turn_matches(payload, state):
         return False
-    collaboration_spawn = _collaboration_spawn(payload)
+    collaboration_spawn = _collaboration_spawn(payload, state)
     if collaboration_spawn is not None:
         role, call_id, tier_overridden, observation = collaboration_spawn
         call_id = _bounded_transcript_key(call_id)
@@ -4541,11 +4585,38 @@ def _consume_subagent_record(
             context["seen_spawn_keys"].add(key)
             _record_scanned_spawn(state, context, role, tier_overridden)
         return True
+    if (payload.get("type") == "function_call" and payload.get("namespace") == "collaboration"
+            and payload.get("name") == "followup_task"):
+        metadata = payload.get("internal_chat_message_metadata_passthrough")
+        if not isinstance(metadata, dict) or metadata.get("turn_id") != state.get("turn_id"):
+            return False
+        call_id = _bounded_transcript_key(payload.get("call_id"))
+        args = payload.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except (ValueError, RecursionError):
+                return False
+        if call_id and isinstance(args, dict):
+            targets = context["followup_targets"]
+            target = _bounded_transcript_key(args.get("target"))
+            if len(targets) >= TRANSCRIPT_MAX_CALLS or targets.setdefault(call_id, target) != target:
+                raise _TranscriptIncomplete
+        return False
     activity = _subagent_activity(payload, state)
     if activity is not None:
         call_id = _bounded_transcript_key(activity.get("event_id"))
         agent_id = _bounded_transcript_key(activity.get("agent_thread_id"))
         kind = _bounded_transcript_key(activity.get("kind")).lower()
+        if (activity.get("parent_bound") and agent_id and kind == "interacted"
+                and call_id in context["followup_targets"]):
+            events = context["followup_events"]
+            path = _bounded_transcript_key(activity.get("agent_path"))
+            target = context["followup_targets"][call_id]
+            count = len(context["lifecycle_completions"].get(agent_id, []))
+            if target in {agent_id, path, path.removeprefix("/root/")}:
+                if events.setdefault(call_id, (agent_id, path, count))[:2] != (agent_id, path):
+                    raise _TranscriptIncomplete
         if activity.get("parent_bound") and agent_id and kind in {"started", "completed"}:
             channel = "lifecycle_starts" if kind == "started" else "lifecycle_completions"
             if agent_id not in context[channel] and len(context[channel]) >= TRANSCRIPT_MAX_AGENTS:
@@ -4554,7 +4625,7 @@ def _consume_subagent_record(
             observation = {name: _bounded_transcript_key(activity.get(name))
                            for name in ("event_id", "agent_path", "model", "reasoning_effort")}
             if observation not in observations:
-                if len(observations) == 2:
+                if len(observations) >= (TRANSCRIPT_MAX_CALLS if kind == "completed" else 2):
                     raise _TranscriptIncomplete
                 observations.append(observation)
         keys = context["contract_calls"].get(call_id)
@@ -4596,7 +4667,7 @@ def _consume_subagent_record(
                 key = f"nested:{call_id}:{observation['index']}"
                 keys.append(key)
                 _remember_spawn_contract(state, key, observation)
-                if key not in context["seen_spawn_keys"]:
+                if not observation.get("unparsed_source") and key not in context["seen_spawn_keys"]:
                     context["seen_spawn_keys"].add(key)
                     _record_scanned_spawn(state, context, observation.get("role") or "", "service_tier_override" in observation["reasons"])
             context["contract_calls"][call_id] = keys
@@ -4734,26 +4805,48 @@ def _task_name_bridges(state: dict[str, Any], context: dict[str, Any]) -> dict[s
             valid = bool(
                 re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", agent_id)
                 and paths[0] == start["agent_path"] == "/root/" + name
-                and len(completions) == 1 and completions[0]["agent_path"] == paths[0]
                 and start["model"] == contract.get("model")
                 and start["reasoning_effort"] in {"", contract.get("effort")}
-                and completions[0]["model"] in {"", contract.get("model")}
-                and completions[0]["reasoning_effort"] in {"", contract.get("effort")}
                 and sum(obs["agent_path"] == paths[0] for values in context["lifecycle_starts"].values() for obs in values) == 1
                 and sum(paths[0] in values for values in context["task_outputs"].values()) == 1
                 and contract.get("spawn_contract_valid") is True
             )
+        positions = [pos for child, path, pos in context["followup_events"].values()
+                     if valid and child == agent_id and path == paths[0]]
+        if valid and (not completions or positions == list(range(1, len(completions) + 1))):
+            # A parent can stop before the child. Keep the validated arguments
+            # intact, but grant no credit until the exact completion arrives.
+            contract["awaiting_completion"] = True
+            continue
         if valid:
-            bindings[agent_id] = {"path": paths[0], "start": start, "stop": completions[0]}
+            valid = all(stop["agent_path"] == paths[0]
+                        and stop["model"] in {"", contract.get("model")}
+                        and stop["reasoning_effort"] in {"", contract.get("effort")} for stop in completions)
+            turns = []
+            if len(completions) > 1:
+                # Every additional completion must follow an exact same-child interaction.
+                turns = [stop["event_id"].removeprefix("subagent-completed-") for stop in completions]
+                valid = (valid and positions == list(range(1, len(completions)))
+                         and len(set(turns)) == len(turns)
+                         and all(tid and stop["event_id"] == "subagent-completed-" + tid
+                                 for tid, stop in zip(turns, completions)))
+        if valid:
+            contract.pop("awaiting_completion", None)
+            bindings[agent_id] = {"path": paths[0], "start": start, "stop": completions[0], "turns": turns}
         else:
             for key in keys:
                 contract = state["spawn_contracts"][key]
+                contract.pop("awaiting_completion", None)
                 contract["spawn_contract_valid"] = False
                 contract["reasons"] = sorted(set(contract.get("reasons", [])) | {"unproven_task_name_bridge"})
     return bindings
 
 
 def _apply_subagent_scan(state: dict[str, Any], path: Path, context: dict[str, Any]) -> str:
+    # Native identities independently enforce the cap even for opaque wrappers.
+    cap = context["lifetime_worker_cap"]
+    if len(context["lifecycle_starts"]) > cap and f"worker_cap_exceeded:{cap}" not in state["violations"]:
+        state["violations"].append(f"worker_cap_exceeded:{cap}")
     if context["spawn_count"] > 0:
         if context["inheriting_spawns"] != context["spawn_count"]:
             state["service_tier_inheritance_verified"] = False
@@ -4801,7 +4894,8 @@ def _apply_subagent_scan(state: dict[str, Any], path: Path, context: dict[str, A
         if role in ROUTES:
             attestation = _attest_child(path, agent_id, {
                 **ROUTES[role], "parent_session_id": state.get("session_id"),
-                **({"task_path": bridge["path"], "parent_turn_id": state.get("turn_id")} if bridge else {}),
+                **({"task_path": bridge["path"], "parent_turn_id": state.get("turn_id"),
+                    "completion_turns": bridge["turns"]} if bridge else {}),
             })
             children[agent_id] = {
                 "status": attestation["reconciliation_status"],
@@ -4891,7 +4985,59 @@ def _reconcile_subagent_transcript(data: dict[str, Any], state: dict[str, Any]) 
     _reconcile_root_transcript(data, state, subagents=True, verification=False)
 
 
-def _handle_unlocked(data: dict[str, Any]) -> dict[str, Any] | None:
+def _completion_notice(state: dict, problems: list[str]) -> str:
+    decision = state["decision"]
+    detail = "; ".join(problems)
+    if decision.get("classification") and decision.get("delegate"):
+        label = f"{decision['model']} / {decision['effort']}"
+        missing = {
+            f"complete 1 required `{decision['route']}` agent(s); got 0": "completion",
+            f"attest 1 required `{decision['route']}` child model/effort pair(s); got 0": "model/effort evidence",
+        }
+        gaps = [missing[p] for p in problems if p in missing]
+        other = [p.replace(decision["route"], label) for p in problems if p not in missing]
+        if gaps:
+            reason = "missing " + " and ".join(gaps)
+            if any(c.get("awaiting_completion") for c in state.get("spawn_contracts", {}).values()):
+                reason = "child started; completion not yet confirmed"
+            elif not state.get("subagents_started"):
+                if any(v.startswith("pre_spawn_denied:") for v in state["violations"]):
+                    reason = "spawn denied by the router"
+                elif state.get("delegation_attempts"):
+                    reason = "spawn attempted but no child start recorded"
+                else:
+                    reason = "no child start recorded"
+            other.insert(0, f"{label}: {reason}")
+        detail = "; ".join(other)
+    return "Router completion gate (advisory): " + detail + "."
+
+
+def _finish_classification(data: dict, root_effort: dict, reserved: dict) -> dict:
+    # The persisted reservation suppresses duplicate submissions while the
+    # slow API request runs outside the process-wide ledger lock.
+    decision = _ai_decision(data, root_effort)
+    with _ledger_lock():
+        state = _read_state(data)
+        try:
+            current = routing_config.load_config(CODEX_HOME / "autorouter/config.json")
+        except routing_config.ConfigError:
+            current = None
+        if state != reserved or current is None or current != _AI_CONFIG:
+            return {"continue": True, "systemMessage": "Auto Router: turn or configuration changed during classification; discarded stale result."}
+        decision.update(_service_tier(data))
+        decision.update(root_effort)
+        decision["effort_evidence"] = _effort_evidence(data, decision, root_effort)
+        decision["visible_route"] = _visible_route(decision, data)
+        decision["announce_route"] = False
+        state["decision"] = decision
+        roles = decision["orchestration"]["allowed_agents"]
+        state["telemetry"]["requested_child_models"] = list(dict.fromkeys(ROUTES[role]["model"] for role in roles))
+        state["telemetry"]["effort_intents"] = list(dict.fromkeys(ROUTES[role]["effort"] for role in roles))
+        _write_existing_state(data, state)
+        return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": _context(decision, state["turn_id"])}}
+
+
+def _handle_unlocked(data: dict[str, Any]) -> dict[str, Any] | Callable[[], dict] | None:
     event = data.get("hook_event_name")
     if event == "UserPromptSubmit":
         if _record_child_prompt(data):
@@ -4939,7 +5085,7 @@ def _handle_unlocked(data: dict[str, Any]) -> dict[str, Any] | None:
                 decision["visible_route"] = _visible_route(decision, data)
                 decision["announce_route"] = False
                 _write_existing_state(data, state)
-                return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": _context(decision)}}
+                return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": _context(decision, state["turn_id"])}}
         routing_profile, routing_profile_source = _read_routing_profile()
         previous = _latest_session_state(data.get("session_id"), data.get("turn_id"))
         previous_decision = previous["decision"] if previous else {}
@@ -5070,20 +5216,8 @@ def _handle_unlocked(data: dict[str, Any]) -> dict[str, Any] | None:
         }
         _write_existing_state(data, state)
         if classify_after_reservation:
-            # Persist a valid owned ledger before the potentially billed request.
-            # If killed after submission, redelivery must not submit it again.
-            decision = _ai_decision(data, root_effort)
-            decision.update(_service_tier(data))
-            decision.update(root_effort)
-            decision["effort_evidence"] = _effort_evidence(data, decision, root_effort)
-            decision["visible_route"] = _visible_route(decision, data)
-            decision["announce_route"] = False
-            state["decision"] = decision
-            roles = decision["orchestration"]["allowed_agents"]
-            state["telemetry"]["requested_child_models"] = list(dict.fromkeys(ROUTES[role]["model"] for role in roles))
-            state["telemetry"]["effort_intents"] = list(dict.fromkeys(ROUTES[role]["effort"] for role in roles))
-            _write_existing_state(data, state)
-        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": _context(decision)}}
+            return lambda: _finish_classification(data, root_effort, state)
+        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": _context(decision, state["turn_id"])}}
 
     agent_id = str(data.get("agent_id") or "")
     state = _state_for_agent(data.get("session_id"), agent_id) if agent_id else None
@@ -5480,7 +5614,12 @@ def _handle_unlocked(data: dict[str, Any]) -> dict[str, Any] | None:
         _write_existing_state(data, state)
         if required and state.get("parent_stop_observed") and state.get("status") == "FAILED_OPEN":
             state["status"] = "RUNNING"
-            state.pop("failed_open_problems", None)
+            previous = state.pop("failed_open_problems", [])
+            # Stop appended this exact suffix. Recompute it once against the
+            # late result, preserving all independent enforcement findings.
+            if (state.pop("pending_completion_notice", False) and previous
+                    and state["violations"][-len(previous):] == previous):
+                del state["violations"][-len(previous):]
             _write_existing_state(data, state)
             return _handle_unlocked({
                 "hook_event_name": "Stop",
@@ -5610,11 +5749,13 @@ def _handle_unlocked(data: dict[str, Any]) -> dict[str, Any] | None:
             # surface the same problems via `systemMessage`, which is not replayed.
             state["status"] = "FAILED_OPEN"
             state["violations"].extend(problems)
+            if any(c.get("awaiting_completion") for c in state.get("spawn_contracts", {}).values()):
+                state["pending_completion_notice"] = True
             state["failed_open_problems"] = problems
             _write_existing_state(data, state)
             return {
                 "continue": True,
-                "systemMessage": "Router completion gate (advisory): " + "; ".join(problems) + ".",
+                "systemMessage": _completion_notice(state, problems),
             }
         state["status"] = "COMPLETE" if not problems else "FAILED_OPEN"
         if problems:
@@ -5688,7 +5829,16 @@ def _guard_spawn(data: dict[str, Any], state: dict[str, Any] | None) -> dict[str
             or plan.get("required_agents") != {role: 1} or plan.get("allowed_agents") != [role]):
         return deny("the current routing decision authorises no new child")
 
-    evidence = spawn_compat.validate_arguments(data.get("tool_input"))
+    arguments = data.get("tool_input")
+    filled = []
+    if isinstance(arguments, dict):
+        defaults = {"model": model, "reasoning_effort": effort}
+        filled = [key for key in defaults if key not in arguments]
+        if filled:
+            if set(arguments) - {"fork_turns", "task_name", "message", *defaults}:
+                return deny("unexpected fields on incomplete spawn")
+            arguments = {**defaults, **arguments}
+    evidence = spawn_compat.validate_arguments(arguments)
     if not evidence["spawn_contract_valid"]:
         return deny(",".join(evidence["reasons"]))
     if (evidence["role"], evidence["model"], evidence["effort"]) != (role, model, effort):
@@ -5697,7 +5847,12 @@ def _guard_spawn(data: dict[str, Any], state: dict[str, Any] | None) -> dict[str
     # Persist the one-shot admission under the same lock used for routing and
     # lifecycle evidence. A failed or cancelled dispatch does not free it.
     state["pre_spawn_authorization"] = call_id
+    if filled:
+        state["spawn_filled_fields"] = filled
     _write_existing_state(data, state)
+    if filled:
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                       "permissionDecision": "allow", "updatedInput": arguments}}
     return None
 
 
@@ -5714,8 +5869,7 @@ def handle(data: dict[str, Any]) -> dict[str, Any] | None:
     _configure_ai_runtime(config)
     if _is_spawn_guard_event(data):
         try:
-            # Classification can hold the ledger across an API call. Never wait
-            # for it long enough for the native hook to time out and fail open.
+            # Never let lock contention cause a native timeout and fail open.
             with _ledger_lock(blocking=False):
                 return _guard_spawn(data, _read_state(data))
         except _LedgerLockBusy:
@@ -5750,7 +5904,8 @@ def handle(data: dict[str, Any]) -> dict[str, Any] | None:
                                            "required_agents": {}, "allowed_agents": []}
                 return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
                                                "additionalContext": _context(replay)}}
-        return _handle_unlocked(data)
+        result = _handle_unlocked(data)
+    return result() if callable(result) else result
 
 
 def main() -> int:
