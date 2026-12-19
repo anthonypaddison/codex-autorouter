@@ -1430,6 +1430,84 @@ class TaskNameReceiptTests(unittest.TestCase):
         router_hook._reconcile_subagent_transcript({"transcript_path": str(path)}, state)
         return state
 
+    def _with_followups(self):
+        self._fixture()
+        child = [json.loads(line) for line in self.child.read_text().splitlines()]
+        child[1]["payload"]["root_turn_id"] = self.turn
+        self.records[3]["payload"]["item"]["id"] = "subagent-completed-child-turn"
+        for i in range(3):
+            turn = f"follow-{i}"
+            call = f"interaction-{i}"
+            self.records.append({"type": "response_item", "payload": {
+                "type": "function_call", "namespace": "collaboration", "name": "followup_task",
+                "arguments": json.dumps({"target": "bounded", "message": "Check again."}),
+                "call_id": call, "internal_chat_message_metadata_passthrough": {"turn_id": self.turn}}})
+            for kind, event in (("interacted", call), ("completed", "subagent-completed-" + turn)):
+                row = json.loads(json.dumps(self.records[3]))
+                row["payload"]["item"].update(kind=kind, id=event)
+                self.records.append(row)
+            for original in child[1:3]:
+                row = json.loads(json.dumps(original))
+                row["payload"]["turn_id"] = turn
+                child.append(row)
+        self.child.write_text("".join(json.dumps(row) + "\n" for row in child))
+
+    def test_unfinished_followup_cannot_reuse_first_completion(self):
+        self._with_followups()
+        self.records = self.records[:7]
+        self.child.write_text("\n".join(self.child.read_text().splitlines()[:3]) + "\n")
+        state = self._scan()
+        self.assertFalse(router_hook._spawn_contract_compliant(state, self.child_id))
+        self.assertFalse(router_hook.CAPABILITY_PATH.exists())
+
+    def test_nested_parse_failure_does_not_establish_another_worker(self):
+        self._fixture()
+        self.records.append({"type": "response_item", "payload": {"type": "custom_tool_call",
+                             "call_id": "ambiguous", "input": "`${tools.spawn_agent(args)}`"}})
+        state = self._scan()
+        self.assertFalse(state["spawn_contracts"]["nested:ambiguous:0"]["spawn_contract_valid"])
+        self.assertNotIn("worker_cap_exceeded:1", state["violations"])
+
+
+    def test_second_native_start_still_exceeds_worker_cap_without_parseable_call(self):
+        self._fixture()
+        extra = json.loads(json.dumps(self.records[1]))
+        extra["payload"]["item"].update(id="extra", agent_path="/root/extra",
+                                       agent_thread_id="00000000-0000-7000-8000-000000000655")
+        self.records.append(extra)
+        self.assertIn("worker_cap_exceeded:1", self._scan()["violations"])
+
+
+    def test_three_followups_still_attest_one_worker(self):
+        self._with_followups()
+        self.records.append(self.records[-1])
+        state = self._scan()
+        self.assertEqual(1, len(state["subagents_completed"]))
+        self.assertEqual(1, len(state["spawn_contracts"]))
+        self.assertTrue(state["agent_attestations"][self.child_id]["completion_matched"])
+        self.assertEqual([], state["violations"])
+
+    def test_followups_need_exact_target_turn_and_effort(self):
+        for case in ("target", "turn", "effort", "missing", "unbound"):
+            with self.subTest(case=case):
+                self._with_followups()
+                rows = [json.loads(line) for line in self.child.read_text().splitlines()]
+                if case == "target":
+                    self.records[-3]["payload"]["arguments"] = '{"target":"other"}'
+                elif case == "turn":
+                    self.records[-1]["payload"]["item"]["id"] = "subagent-completed-other"
+                elif case == "effort":
+                    rows[3]["payload"]["effort"] = "high"
+                elif case == "missing":
+                    rows.pop()
+                else:
+                    self.records.pop(-2)
+                self.child.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                state = self._scan()
+                self.assertFalse(state["agent_attestations"].get(self.child_id, {}).get("matched"))
+                self.assertFalse(router_hook.CAPABILITY_PATH.exists())
+
+
     def test_parent_stop_then_exact_late_child_recovers(self):
         self._fixture()
         path = self.child.with_name(f"rollout-{self.session}.jsonl")

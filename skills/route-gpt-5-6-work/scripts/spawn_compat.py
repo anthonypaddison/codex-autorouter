@@ -295,7 +295,11 @@ def observe_nested_calls(source: str) -> list[dict[str, Any]]:
     try:
         tokens = _spawn_tokens(source)
     except _UnprovenSpawn:
-        return [{**validate_arguments(None), "index": 0}]
+        # A quoted name in diagnostic text is not evidence of an invocation.
+        # Keep ambiguous call syntax untrusted, without inventing a worker.
+        if not re.search(r"spawn_agent\s*(?:\(|/|\?\.|['\"]\s*\]\s*\()", source):
+            return []
+        return [{**validate_arguments(None), "index": 0, "unparsed_source": True}]
     calls = []
     names = {"spawn_agent", "multi_agent_v1__spawn_agent", "collaboration__spawn_agent"}
     for pos, token in enumerate(tokens):

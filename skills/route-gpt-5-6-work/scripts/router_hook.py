@@ -3796,6 +3796,9 @@ def _attest_child(parent_transcript: Path, agent_id: str, expected: dict[str, An
         return attestation
     candidate = candidates[0]
     contexts: set[tuple[str, str, str]] = set()
+    # Only the parent's fully correlated follow-up sequence permits multiple turns.
+    turns = expected.get("completion_turns", ())
+    finished = 0
     mutation_seen = False
     recursive_spawn_seen = False
     identity_seen = False
@@ -3803,7 +3806,7 @@ def _attest_child(parent_transcript: Path, agent_id: str, expected: dict[str, An
     structured_completion = True
 
     def visit(record: dict[str, Any]) -> bool:
-        nonlocal mutation_seen, recursive_spawn_seen, identity_seen, structured_completion
+        nonlocal mutation_seen, recursive_spawn_seen, identity_seen, structured_completion, finished
         payload = record.get("payload", {})
         if not isinstance(payload, dict):
             raise _TranscriptIncomplete
@@ -3824,7 +3827,13 @@ def _attest_child(parent_transcript: Path, agent_id: str, expected: dict[str, An
             relevant = True
         if expected.get("task_path") and record.get("type") == "event_msg" and payload.get("type") == "task_complete":
             pair = (_bounded_transcript_key(payload.get("root_turn_id")), _bounded_transcript_key(payload.get("turn_id")))
-            if len(completions) == 2 and pair not in completions:
+            if turns and pair not in completions:
+                if (finished >= len(turns) or pair != (expected["parent_turn_id"], turns[finished])
+                        or (expected["model"], expected["effort"], pair[1]) not in contexts):
+                    attestation["contradictory"] = True
+                    return False
+                finished += 1
+            if not turns and len(completions) == 2 and pair not in completions:
                 raise _TranscriptIncomplete
             completions.add(pair)
             message = payload.get("last_agent_message")
@@ -3843,6 +3852,13 @@ def _attest_child(parent_transcript: Path, agent_id: str, expected: dict[str, An
             if (not contexts and not payload.get("root_turn_id")
                     and re.fullmatch(r"auto-compact-[0-9]+", context[2])):
                 return False
+            if turns:
+                if (finished >= len(turns) or context != (expected["model"], expected["effort"], turns[finished])
+                        or payload.get("root_turn_id") != expected["parent_turn_id"]):
+                    attestation["contradictory"] = True
+                else:
+                    contexts.add(context)
+                return True
             if context not in contexts and len(contexts) < 2:
                 contexts.add(context)
             if context not in contexts or len(contexts) > 1:
@@ -3872,6 +3888,12 @@ def _attest_child(parent_transcript: Path, agent_id: str, expected: dict[str, An
     if not identity_seen or not contexts or attestation["contradictory"]:
         attestation["reconciliation_status"] = "INCOMPLETE"
         return attestation
+    if turns:
+        if finished != len(turns):
+            attestation["reconciliation_status"] = "INCOMPLETE"
+            return attestation
+        attestation["completed_turn_ids"] = list(turns)
+        contexts = {(expected["model"], expected["effort"], turns[0])}
     if len(contexts) == 1:
         model, effort, turn_id = next(iter(contexts))
         if not turn_id:
@@ -3883,7 +3905,8 @@ def _attest_child(parent_transcript: Path, agent_id: str, expected: dict[str, An
         attestation["matched"] = model == expected["model"] and effort == expected["effort"]
         if expected.get("task_path"):
             attestation["completion_matched"] = bool(
-                completions == {(str(expected.get("parent_turn_id") or ""), turn_id)} and structured_completion
+                completions == {(str(expected.get("parent_turn_id") or ""), tid) for tid in turns or (turn_id,)}
+                and structured_completion
             )
             attestation["matched"] &= attestation["completion_matched"] and not recursive_spawn_seen
         attestation["reconciliation_status"] = "FOUND"
@@ -4449,6 +4472,8 @@ def _subagent_scan_context(state: dict[str, Any]) -> dict[str, Any] | None:
         "task_names": {},
         "task_outputs": {},
         "exact_turn_calls": set(),
+        "followup_targets": {},
+        "followup_events": {},
         "lifecycle_starts": {},
         "lifecycle_completions": {},
     }
@@ -4557,11 +4582,38 @@ def _consume_subagent_record(
             context["seen_spawn_keys"].add(key)
             _record_scanned_spawn(state, context, role, tier_overridden)
         return True
+    if (payload.get("type") == "function_call" and payload.get("namespace") == "collaboration"
+            and payload.get("name") == "followup_task"):
+        metadata = payload.get("internal_chat_message_metadata_passthrough")
+        if not isinstance(metadata, dict) or metadata.get("turn_id") != state.get("turn_id"):
+            return False
+        call_id = _bounded_transcript_key(payload.get("call_id"))
+        args = payload.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except (ValueError, RecursionError):
+                return False
+        if call_id and isinstance(args, dict):
+            targets = context["followup_targets"]
+            target = _bounded_transcript_key(args.get("target"))
+            if len(targets) >= TRANSCRIPT_MAX_CALLS or targets.setdefault(call_id, target) != target:
+                raise _TranscriptIncomplete
+        return False
     activity = _subagent_activity(payload, state)
     if activity is not None:
         call_id = _bounded_transcript_key(activity.get("event_id"))
         agent_id = _bounded_transcript_key(activity.get("agent_thread_id"))
         kind = _bounded_transcript_key(activity.get("kind")).lower()
+        if (activity.get("parent_bound") and agent_id and kind == "interacted"
+                and call_id in context["followup_targets"]):
+            events = context["followup_events"]
+            path = _bounded_transcript_key(activity.get("agent_path"))
+            target = context["followup_targets"][call_id]
+            count = len(context["lifecycle_completions"].get(agent_id, []))
+            if target in {agent_id, path, path.removeprefix("/root/")}:
+                if events.setdefault(call_id, (agent_id, path, count))[:2] != (agent_id, path):
+                    raise _TranscriptIncomplete
         if activity.get("parent_bound") and agent_id and kind in {"started", "completed"}:
             channel = "lifecycle_starts" if kind == "started" else "lifecycle_completions"
             if agent_id not in context[channel] and len(context[channel]) >= TRANSCRIPT_MAX_AGENTS:
@@ -4570,7 +4622,7 @@ def _consume_subagent_record(
             observation = {name: _bounded_transcript_key(activity.get(name))
                            for name in ("event_id", "agent_path", "model", "reasoning_effort")}
             if observation not in observations:
-                if len(observations) == 2:
+                if len(observations) >= (TRANSCRIPT_MAX_CALLS if kind == "completed" else 2):
                     raise _TranscriptIncomplete
                 observations.append(observation)
         keys = context["contract_calls"].get(call_id)
@@ -4612,7 +4664,7 @@ def _consume_subagent_record(
                 key = f"nested:{call_id}:{observation['index']}"
                 keys.append(key)
                 _remember_spawn_contract(state, key, observation)
-                if key not in context["seen_spawn_keys"]:
+                if not observation.get("unparsed_source") and key not in context["seen_spawn_keys"]:
                     context["seen_spawn_keys"].add(key)
                     _record_scanned_spawn(state, context, observation.get("role") or "", "service_tier_override" in observation["reasons"])
             context["contract_calls"][call_id] = keys
@@ -4756,18 +4808,28 @@ def _task_name_bridges(state: dict[str, Any], context: dict[str, Any]) -> dict[s
                 and sum(paths[0] in values for values in context["task_outputs"].values()) == 1
                 and contract.get("spawn_contract_valid") is True
             )
-        if valid and not completions:
+        positions = [pos for child, path, pos in context["followup_events"].values()
+                     if valid and child == agent_id and path == paths[0]]
+        if valid and (not completions or positions == list(range(1, len(completions) + 1))):
             # A parent can stop before the child. Keep the validated arguments
             # intact, but grant no credit until the exact completion arrives.
             contract["awaiting_completion"] = True
             continue
         if valid:
-            valid = (len(completions) == 1 and completions[0]["agent_path"] == paths[0]
-                     and completions[0]["model"] in {"", contract.get("model")}
-                     and completions[0]["reasoning_effort"] in {"", contract.get("effort")})
+            valid = all(stop["agent_path"] == paths[0]
+                        and stop["model"] in {"", contract.get("model")}
+                        and stop["reasoning_effort"] in {"", contract.get("effort")} for stop in completions)
+            turns = []
+            if len(completions) > 1:
+                # Every additional completion must follow an exact same-child interaction.
+                turns = [stop["event_id"].removeprefix("subagent-completed-") for stop in completions]
+                valid = (valid and positions == list(range(1, len(completions)))
+                         and len(set(turns)) == len(turns)
+                         and all(tid and stop["event_id"] == "subagent-completed-" + tid
+                                 for tid, stop in zip(turns, completions)))
         if valid:
             contract.pop("awaiting_completion", None)
-            bindings[agent_id] = {"path": paths[0], "start": start, "stop": completions[0]}
+            bindings[agent_id] = {"path": paths[0], "start": start, "stop": completions[0], "turns": turns}
         else:
             for key in keys:
                 contract = state["spawn_contracts"][key]
@@ -4778,6 +4840,10 @@ def _task_name_bridges(state: dict[str, Any], context: dict[str, Any]) -> dict[s
 
 
 def _apply_subagent_scan(state: dict[str, Any], path: Path, context: dict[str, Any]) -> str:
+    # Native identities independently enforce the cap even for opaque wrappers.
+    cap = context["lifetime_worker_cap"]
+    if len(context["lifecycle_starts"]) > cap and f"worker_cap_exceeded:{cap}" not in state["violations"]:
+        state["violations"].append(f"worker_cap_exceeded:{cap}")
     if context["spawn_count"] > 0:
         if context["inheriting_spawns"] != context["spawn_count"]:
             state["service_tier_inheritance_verified"] = False
@@ -4825,7 +4891,8 @@ def _apply_subagent_scan(state: dict[str, Any], path: Path, context: dict[str, A
         if role in ROUTES:
             attestation = _attest_child(path, agent_id, {
                 **ROUTES[role], "parent_session_id": state.get("session_id"),
-                **({"task_path": bridge["path"], "parent_turn_id": state.get("turn_id")} if bridge else {}),
+                **({"task_path": bridge["path"], "parent_turn_id": state.get("turn_id"),
+                    "completion_turns": bridge["turns"]} if bridge else {}),
             })
             children[agent_id] = {
                 "status": attestation["reconciliation_status"],
