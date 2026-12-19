@@ -51,8 +51,9 @@ legacy policies below. Respect all task-specific no-child/no-spend constraints.
 Setup is an explicit user action through `python3 <plugin-root>/scripts/autorouter.py
 setup`; it offers a wizard and equivalent noninteractive flags. Never run setup
 or change Codex defaults automatically. If setup is absent, the compatibility
-path remains active and a setup reminder may be shown. Classification returns
-only model and effort; elapsed time and token telemetry do not prove savings.
+path remains active and a setup reminder may be shown. The classifier returns
+one ID mapped locally to a permitted model and effort. Elapsed time and token
+telemetry do not prove savings.
 
 The remaining model-family policy applies only to the legacy compatibility mode.
 

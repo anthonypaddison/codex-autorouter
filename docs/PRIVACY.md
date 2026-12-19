@@ -52,7 +52,8 @@ that provider abuse-monitoring retention is disabled. Provider data controls and
 the user's API account apply, separately from Codex authentication/allowance.
 Development tests use fake keys and mocked HTTP only.
 
-The classifier requests only model and effort, not a free-text rationale.
+The classifier requests a single selection ID, not a free-text rationale.
+The worker maps that ID to an approved model and effort for that request.
 Incomplete results record only a known reason code or `unknown`. Ledgers retain only selected model and
 effort, classifier provider/model/effort, fixed reason/status codes, elapsed milliseconds, request attempts
 and observed numeric token counts. Invocation attempts are not billed-request

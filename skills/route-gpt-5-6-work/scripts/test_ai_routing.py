@@ -37,11 +37,11 @@ def catalogue():
     }
 
 
-def answer(model="future-small", effort="low", **extra):
+def answer(selection="0", **extra):
     return {
         "status": "completed", "output": [{"type": "message", "role": "assistant",
             "content": [{"type": "output_text", "text": json.dumps({
-            "model": model, "effort": effort, **extra,
+            "selection": selection, **extra,
         })}]}], "usage": {"input_tokens": 100,
             "input_tokens_details": {"cached_tokens": 20}, "output_tokens": 12},
     }
@@ -159,7 +159,7 @@ class ClassifierTests(unittest.TestCase):
         self.assertNotIn('extraction', json.dumps(result))
 
     def test_failed_selection_still_reports_observed_classifier_token_overhead(self):
-        result = self.run_classifier(answer('outside', 'low'))
+        result = self.run_classifier(answer('outside'))
         self.assertEqual(result['usage']['input_tokens'], 100)
 
     def test_api_request_excludes_tools_and_uses_strict_schema(self):
@@ -173,14 +173,17 @@ class ClassifierTests(unittest.TestCase):
         self.assertFalse(payload['text']['format']['schema']['additionalProperties'])
         self.assertEqual(payload['max_output_tokens'], 256)
         schema = payload['text']['format']['schema']
-        self.assertEqual(set(schema['properties']), {'model', 'effort'})
-        self.assertEqual(schema['required'], ['model', 'effort'])
+        self.assertEqual(schema['properties'], {'selection': {'type': 'string', 'enum': ['0', '1', '2']}})
+        self.assertEqual(schema['required'], ['selection'])
+        self.assertEqual(json.loads(payload['input'])['permitted_selections'], {
+            'future-small': {'0': 'low'}, 'future-large': {'1': 'medium', '2': 'high'},
+        })
         self.assertIn('Perform a read-only extraction.', json.dumps(payload['input']))
         self.assertEqual(credential_env, 'AUTOROUTER_TEST_API_KEY')
         self.assertEqual(timeout, 6)
 
     def test_invalid_responses_use_one_fallback_without_retry(self):
-        cases = [answer('outside', 'low'), answer('future-small', 'high'), answer(rationale='secret' * 100),
+        cases = [answer('outside'), answer(1), answer(rationale='secret' * 100),
                  {'status': 'failed'}, {}, {**answer(), 'output': answer()['output'] * 2}]
         for events in cases:
             with self.subTest(events=events):
@@ -192,8 +195,20 @@ class ClassifierTests(unittest.TestCase):
     def test_explicit_preference_is_enforced_not_merely_prompted(self):
         result = self.run_classifier(preferred_model='future-large')
         self.assertEqual(result['status'], 'fallback')
-        result = self.run_classifier(answer('future-large', 'medium'), preferred_model='future-large')
-        self.assertEqual((result['model'], result['effort']), ('future-large', 'medium'))
+        payload = self.calls[0][0]
+        self.assertEqual(payload['text']['format']['schema']['properties']['selection']['enum'], ['1', '2'])
+        self.assertEqual(json.loads(payload['input'])['permitted_selections'], {
+            'future-large': {'1': 'medium', '2': 'high'},
+        })
+        result = self.run_classifier(answer('1'), preferred_model='future-large')
+        self.assertEqual((result['model'], result['effort'], result['status']), ('future-large', 'medium', 'selected'))
+
+    def test_selection_id_uses_the_current_configuration(self):
+        doc = configuration()
+        doc['executors'].reverse()
+        result = self.ai.classify('Review.', doc, runner=lambda *args: answer('0'))
+        self.assertEqual((result['model'], result['effort'], result['status']),
+                         ('future-large', 'medium', 'selected'))
 
     def test_unsupported_explicit_preference_does_not_fall_back_to_another_model(self):
         result = self.run_classifier(preferred_model='outside')
@@ -268,8 +283,9 @@ class ClassifierTests(unittest.TestCase):
         for name, prompt, old_route, old_plan in ROUTE_PROBES:
             with self.subTest(case=name):
                 result = self.ai.classify(prompt, configuration(), catalogue(),
-                    runner=lambda *args: answer('future-large', 'high'))
+                    runner=lambda *args: answer('2'))
                 self.assertEqual((result['model'], result['effort']), ('future-large', 'high'))
+                self.assertEqual(result['status'], 'selected')
                 self.assertEqual(result['calls'], 1)
                 self.assertNotIn('savings', result)
 
@@ -301,9 +317,9 @@ class ClassifierTests(unittest.TestCase):
             self.assertEqual(result['calls'], 1)
             self.assertEqual(result['status'], 'fallback')
 
-    def test_non_scalar_pair_and_duplicate_json_keys_cannot_authorise(self):
-        for text in ('{"model":[],"effort":{}}',
-                     '{"model":"outside","model":"future-small","effort":"low"}'):
+    def test_non_scalar_duplicate_and_legacy_selections_cannot_authorise(self):
+        for text in ('{"selection":[]}', '{"selection":"1","selection":"0"}',
+                     '{"model":"future-small","effort":"low"}'):
             response = answer(); response['output'][0]['content'][0]['text'] = text
             result = self.run_classifier(response)
             self.assertEqual(result['status'], 'fallback')
